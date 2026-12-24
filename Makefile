@@ -9,6 +9,8 @@
 GO := go
 GOLANGCI_LINT := golangci-lint
 GOLANGCI_LINT_VERSION := v2.16.0
+GOLANGCI_LINT_URL := https://github.com/golangci/golangci-lint/releases/download
+TOOLS_DIR = $(shell $(GO) env GOPATH)/bin
 FUZZ_TIME := 30s
 COVERAGE_FILE := coverage.out
 COVERAGE_HTML := coverage.html
@@ -103,12 +105,20 @@ clean:
 ## install-tools: Install required development tools
 install-tools:
 	@echo "$(COLOR_YELLOW)→ Installing development tools...$(COLOR_RESET)"
-	@which $(GOLANGCI_LINT) > /dev/null 2>&1 || \
-		(echo "Installing golangci-lint $(GOLANGCI_LINT_VERSION)..." && \
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $$(go env GOPATH)/bin $(GOLANGCI_LINT_VERSION))
-	@$(GOLANGCI_LINT) version | grep -q "has version $(shell echo $(GOLANGCI_LINT_VERSION) | sed 's/v//')" || \
-		(echo "Updating golangci-lint to $(GOLANGCI_LINT_VERSION)..." && \
-		curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -- -b $$(go env GOPATH)/bin $(GOLANGCI_LINT_VERSION))
+	@set -e; \
+	version="$(GOLANGCI_LINT_VERSION:v%=%)"; \
+	if $(GOLANGCI_LINT) version 2>/dev/null | grep -qF "has version $$version "; then exit 0; fi; \
+	echo "Installing golangci-lint $$version..."; \
+	name="golangci-lint-$$version-$$($(GO) env GOHOSTOS)-$$($(GO) env GOHOSTARCH)"; \
+	url="$(GOLANGCI_LINT_URL)/v$$version"; \
+	tmp="$$(mktemp -d)"; trap 'rm -rf "$$tmp"' EXIT; \
+	curl -sSfL -o "$$tmp/$$name.tar.gz" "$$url/$$name.tar.gz"; \
+	curl -sSfL -o "$$tmp/checksums.txt" "$$url/golangci-lint-$$version-checksums.txt"; \
+	(cd "$$tmp" && awk -v f="$$name.tar.gz" '$$2 == f' checksums.txt > wanted.txt && \
+		test -s wanted.txt && shasum -a 256 -c wanted.txt); \
+	tar -xzf "$$tmp/$$name.tar.gz" -C "$$tmp"; \
+	mkdir -p "$(TOOLS_DIR)"; \
+	install -m 755 "$$tmp/$$name/golangci-lint" "$(TOOLS_DIR)/golangci-lint"
 	@echo "$(COLOR_GREEN)✓ Tools installed$(COLOR_RESET)"
 
 ## check-tools: Check installed tool versions and compatibility
