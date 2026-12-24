@@ -8,6 +8,8 @@
   limited by the shutdown timeout; the same applies to canceling the context
 * Fixed concurrent state access after an action timeout, the next action now
   waits until the expired one has returned
+* The shutdown timeout now also limits running actions when an action timeout is
+  configured, and `Err()` always reports an exceeded shutdown timeout
 * Fixed goroutines of `Repeat()` running on after a failing asynchronous action
 * Stopped actors now always return the error code `ErrShutdown`
 * Contexts and timeouts of callers now also work while their action is running,

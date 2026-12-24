@@ -82,7 +82,10 @@ bench:
 fuzz:
 	@echo "$(COLOR_YELLOW)→ Running fuzz tests...$(COLOR_RESET)"
 	@echo "$(COLOR_BLUE)Note: Fuzz tests run for $(FUZZ_TIME) each$(COLOR_RESET)"
-	@set -e; for target in $$($(GO) test -list='^Fuzz' . | grep '^Fuzz'); do \
+	@set -e; \
+	list="$$($(GO) test -list='^Fuzz' .)" || { echo "$$list"; exit 1; }; \
+	targets="$$(echo "$$list" | grep '^Fuzz')" || { echo "No fuzz tests found"; exit 1; }; \
+	for target in $$targets; do \
 		$(GO) test -fuzz="^$$target$$" -fuzztime=$(FUZZ_TIME) -run=^$$ .; \
 	done
 	@echo "$(COLOR_GREEN)✓ Fuzz tests completed$(COLOR_RESET)"

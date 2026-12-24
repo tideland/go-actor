@@ -160,22 +160,28 @@ func (a *Actor[S]) drain() error {
 	pending := len(a.requests)
 	a.submitting.Unlock()
 
-	for ; pending > 0; pending-- {
-		if ctx.Err() != nil {
-			return &ActorError{
-				Op:   "shutdown",
-				Err:  ctx.Err(),
-				Code: ErrTimeout,
-			}
-		}
+	for ; pending > 0 && ctx.Err() == nil; pending-- {
 		if err := a.executeRequest(<-a.requests); err != nil {
 			return err
 		}
+	}
+	// Also reported if only the last action exceeded the time.
+	if ctx.Err() != nil {
+		return shutdownTimeoutError(ctx)
 	}
 	return &ActorError{
 		Op:   "run",
 		Err:  a.ctx.Err(),
 		Code: ErrShutdown,
+	}
+}
+
+// shutdownTimeoutError creates the error for an exceeded shutdown timeout.
+func shutdownTimeoutError(ctx context.Context) error {
+	return &ActorError{
+		Op:   "shutdown",
+		Err:  ctx.Err(),
+		Code: ErrTimeout,
 	}
 }
 
@@ -218,6 +224,9 @@ func (a *Actor[S]) executeRequest(req *request[S]) error {
 // the timeout expires. Actions cannot be interrupted, so the actor waits for
 // an expired one before it continues. Otherwise two actions would access the
 // state at the same time.
+//
+// When stopping, the shutdown timeout limits the waiting. If it is exceeded the
+// action is abandoned, but then no other one will be executed either.
 func (a *Actor[S]) executeWithTimeout(req *request[S], timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -229,43 +238,53 @@ func (a *Actor[S]) executeWithTimeout(req *request[S], timeout time.Duration) er
 		result <- req.action(&a.state)
 	}()
 
-	select {
-	case <-ended:
-		select {
-		case err := <-result:
-			return req.finish(err)
-		default:
-			return req.finish(&ActorError{
-				Op:   "execute",
-				Err:  errActionExited,
-				Code: ErrCanceled,
-			})
+	var (
+		err      error
+		answered bool
+		expired  = ctx.Done()
+		stopped  = a.ctx.Done()
+		shutdown <-chan struct{}
+	)
+	// finish answers the request once, later results are dropped.
+	finish := func(e error) {
+		if !answered {
+			answered = true
+			err = req.finish(e)
 		}
-	case <-ctx.Done():
 	}
-
-	err := req.finish(&ActorError{
-		Op:   "execute",
-		Err:  ctx.Err(),
-		Code: ErrTimeout,
-	})
-	if err != nil {
-		// Asynchronous, so the actor has to stop.
-		a.cancel()
+	for {
+		select {
+		case <-ended:
+			select {
+			case e := <-result:
+				finish(e)
+			default:
+				finish(&ActorError{
+					Op:   "execute",
+					Err:  errActionExited,
+					Code: ErrCanceled,
+				})
+			}
+			return err
+		case <-expired:
+			expired = nil
+			finish(&ActorError{
+				Op:   "execute",
+				Err:  ctx.Err(),
+				Code: ErrTimeout,
+			})
+			if err != nil {
+				// Asynchronous, so the actor has to stop.
+				a.cancel()
+			}
+		case <-stopped:
+			stopped = nil
+			shutdown = a.shutdownContext().Done()
+		case <-shutdown:
+			finish(shutdownTimeoutError(a.shutdownContext()))
+			return err
+		}
 	}
-
-	select {
-	case <-ended:
-		return err
-	case <-a.ctx.Done():
-	}
-	// When stopping the waiting is limited. If the time is over the action is
-	// abandoned, but then no other one will be executed either.
-	select {
-	case <-ended:
-	case <-a.shutdownContext().Done():
-	}
-	return err
 }
 
 // finish sends the result of the action to the waiting caller. For
@@ -541,7 +560,8 @@ func (a *Actor[S]) Update(updater func(*S) (any, error)) (any, error) {
 // the context of the configuration has the same effect.
 //
 // A running action cannot be interrupted. Without an action timeout the actor
-// waits for its end, even beyond the shutdown timeout.
+// waits for its end, even beyond the shutdown timeout. With one the action is
+// abandoned when the shutdown timeout is exceeded, but it may still be running.
 func (a *Actor[S]) Stop() {
 	a.cancel()
 }

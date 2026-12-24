@@ -245,6 +245,76 @@ func TestTimeoutNeverReturning(t *testing.T) {
 	})
 }
 
+// TestShutdownBeforeActionTimeout verifies the shutdown timeout also limits
+// actions whose own, longer timeout has not expired yet.
+func TestShutdownBeforeActionTimeout(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	start := func() *actor.Actor[Counter] {
+		act, err := actor.Go(Counter{}, actor.DefaultConfig().
+			SetActionTimeout(time.Minute).
+			SetShutdownTimeout(30*time.Millisecond))
+		verify.NoError(t, err)
+		return act
+	}
+	t.Run("running", func(t *testing.T) {
+		act := start()
+		running := make(chan struct{})
+		blocked := act.DoAsyncAwait(func(*Counter) { close(running); <-release })
+		<-running
+		dropped := act.DoAsyncAwait(func(*Counter) { t.Error("executed in parallel") })
+		act.Stop()
+		within(t, "shutdown", func() {
+			verifyCode(t, blocked(), "shutdown", actor.ErrTimeout)
+			verifyCode(t, dropped(), "do-async-await", actor.ErrShutdown)
+			<-act.Done()
+		})
+		verifyCode(t, act.Err(), "shutdown", actor.ErrTimeout)
+	})
+	t.Run("draining", func(t *testing.T) {
+		act := start()
+		unblock := blockActor(t, act)
+		verify.NoError(t, act.DoAsync(func(*Counter) { <-release }))
+		dropped := act.DoAsyncAwait(func(*Counter) { t.Error("executed in parallel") })
+		act.Stop()
+		unblock()
+		within(t, "shutdown", func() {
+			verifyCode(t, dropped(), "do-async-await", actor.ErrShutdown)
+			<-act.Done()
+		})
+		verifyCode(t, act.Err(), "shutdown", actor.ErrTimeout)
+	})
+	t.Run("ends-in-time", func(t *testing.T) {
+		act, err := actor.Go(Counter{}, actor.DefaultConfig().SetActionTimeout(time.Minute))
+		verify.NoError(t, err)
+		unblock := blockActor(t, act)
+		last := act.DoAsyncAwait(func(*Counter) {})
+		act.Stop()
+		unblock()
+		within(t, "shutdown", func() {
+			verify.NoError(t, last())
+			<-act.Done()
+		})
+		verifyCode(t, act.Err(), "run", actor.ErrShutdown)
+	})
+}
+
+// TestLastActionExceedsShutdown verifies the exceeded shutdown timeout is
+// reported even if no action is left to be dropped.
+func TestLastActionExceedsShutdown(t *testing.T) {
+	act, err := actor.Go(Counter{}, actor.DefaultConfig().SetShutdownTimeout(10*time.Millisecond))
+	verify.NoError(t, err)
+	release := blockActor(t, act)
+	last := act.DoAsyncAwait(func(*Counter) { time.Sleep(50 * time.Millisecond) })
+	act.Stop()
+	release()
+	within(t, "shutdown", func() {
+		verify.NoError(t, last())
+		<-act.Done()
+	})
+	verifyCode(t, act.Err(), "shutdown", actor.ErrTimeout)
+}
+
 // TestActionExits verifies the caller gets an error if the action leaves its
 // goroutine without returning, like testing.T.FailNow() does.
 func TestActionExits(t *testing.T) {

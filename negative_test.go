@@ -154,9 +154,10 @@ func TestCanceledWhileQueued(t *testing.T) {
 	await := act.DoAsyncAwaitWithErrorContext(ctx, run)
 	verify.NoError(t, act.DoAsyncWithErrorContext(ctx, run))
 	cancel()
+	// Await while the actor is still blocked, so it cannot answer first.
+	verifyCode(t, await(), "do-async-await", actor.ErrCanceled)
 	release()
 
-	verifyCode(t, await(), "do-async-await", actor.ErrCanceled)
 	value, err := act.Query(func(s *Counter) any { return s.value })
 	verify.NoError(t, err)
 	verify.Equal(t, value.(int), 0)
@@ -410,13 +411,17 @@ func TestContextEndsWhileRunning(t *testing.T) {
 			defer act.Stop()
 			release := make(chan struct{})
 			within(t, "caller", func() {
-				err := act.DoWithErrorTimeout(20*time.Millisecond, func(s *Counter) error {
+				// Cancel inside the action, so it's surely running.
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				err := act.DoWithErrorContext(ctx, func(s *Counter) error {
+					cancel()
 					<-release
 					s.value = 1
 					return nil
 				})
 				verifyCode(t, err, "do", actor.ErrCanceled)
-				verify.True(t, errors.Is(err, context.DeadlineExceeded))
+				verify.True(t, errors.Is(err, context.Canceled))
 			})
 			close(release)
 			value, err := act.Query(func(s *Counter) any { return s.value })

@@ -140,7 +140,7 @@ cfg := actor.NewConfig(ctx).SetActionTimeout(5 * time.Second)
 
 Sets the maximum time for executing the queued actions after a stop. When it is exceeded the remaining actions are dropped, their waiting callers receive an `ErrShutdown`, and `Err()` returns an `ErrTimeout`.
 
-Running actions cannot be interrupted. Without an action timeout the actor waits for the running action, even beyond the shutdown timeout.
+Running actions cannot be interrupted. Without an action timeout the actor waits for the running action, even beyond the shutdown timeout. With an action timeout the running action is abandoned when the shutdown timeout is exceeded and its waiting caller receives an `ErrTimeout`, but it may still be running in the background.
 
 **Parameters:**
 - `timeout`: Maximum shutdown wait time (default: 5 seconds)
