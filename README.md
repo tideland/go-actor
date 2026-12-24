@@ -248,7 +248,7 @@ stateDiagram-v2
 
 1. **Creation**: `actor.Go(initialState, config)` starts the actor goroutine
 2. **Running**: Actor processes messages from the queue sequentially
-3. **Draining**: `.Stop()` prevents new messages and processes remaining queue
+3. **Draining**: `.Stop()` prevents new messages and processes remaining queue, limited by the shutdown timeout
 4. **Finalizer**: Cleanup callback (if configured) runs after queue is empty
 5. **Complete**: Actor goroutine exits
 
