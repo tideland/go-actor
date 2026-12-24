@@ -23,7 +23,8 @@ const (
 	ErrTimeout
 	// ErrCanceled signals that the operation was canceled.
 	ErrCanceled
-	// ErrPanic signals that a panic occurred during action execution.
+	// ErrPanic is reserved for panics during action execution. The actor
+	// itself never returns it, panics are not recovered.
 	ErrPanic
 	// ErrInvalid signals invalid parameters or state.
 	ErrInvalid

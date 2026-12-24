@@ -8,7 +8,8 @@
 # Variables
 GO := go
 GOLANGCI_LINT := golangci-lint
-GOLANGCI_LINT_VERSION := v2.7.2
+GOLANGCI_LINT_VERSION := v2.16.0
+FUZZ_TIME := 30s
 COVERAGE_FILE := coverage.out
 COVERAGE_HTML := coverage.html
 
@@ -78,8 +79,10 @@ bench:
 ## fuzz: Run fuzz tests (requires Go 1.18+)
 fuzz:
 	@echo "$(COLOR_YELLOW)→ Running fuzz tests...$(COLOR_RESET)"
-	@echo "$(COLOR_BLUE)Note: Fuzz tests run for 30 seconds each$(COLOR_RESET)"
-	@$(GO) test -fuzz=FuzzAction -fuzztime=30s -run=^$$ ./...
+	@echo "$(COLOR_BLUE)Note: Fuzz tests run for $(FUZZ_TIME) each$(COLOR_RESET)"
+	@set -e; for target in $$($(GO) test -list='^Fuzz' . | grep '^Fuzz'); do \
+		$(GO) test -fuzz="^$$target$$" -fuzztime=$(FUZZ_TIME) -run=^$$ .; \
+	done
 	@echo "$(COLOR_GREEN)✓ Fuzz tests completed$(COLOR_RESET)"
 
 ## coverage: Generate test coverage report

@@ -12,6 +12,7 @@ package actor
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,7 +40,27 @@ type Actor[S any] struct {
 	status   atomic.Bool
 	done     chan struct{}
 	config   *Config
+
+	// submitting is held shared while queueing a request. The actor
+	// acquires it exclusively once after canceling ctx, so that afterwards
+	// no request can enter the queue anymore.
+	submitting sync.RWMutex
+
+	// shutdownCtx limits the shutdown, see shutdownContext(). Only
+	// used by the actor goroutine.
+	shutdownCtx    context.Context
+	shutdownCancel func()
 }
+
+// errActionExited signals an action which left its goroutine without
+// returning, e.g. by calling runtime.Goexit().
+var errActionExited = errors.New("action exited without returning")
+
+// Errors signaling the submission of invalid parameters.
+var (
+	errNilAction  = errors.New("action cannot be nil")
+	errNilContext = errors.New("context cannot be nil")
+)
 
 // request represents a queued action to be performed on the state
 type request[S any] struct {
@@ -64,6 +85,10 @@ func Go[S any](initialState S, cfg *Config) (*Actor[S], error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+
+	// Use a copy, later changes must not influence the running actor.
+	cfgCopy := *cfg
+	cfg = &cfgCopy
 
 	ctx, cancel := context.WithCancel(cfg.Context())
 
@@ -98,25 +123,70 @@ func (a *Actor[S]) run() {
 		a.err.Store(&finalErr)
 	}()
 
-	for {
+	// Release submitters waiting for space in the queue, however we exit.
+	defer a.cancel()
+
+	if finalErr = a.process(); finalErr == nil {
+		finalErr = a.drain()
+	}
+	if a.shutdownCancel != nil {
+		a.shutdownCancel()
+	}
+}
+
+// process executes requests until the actor is stopped, then it returns nil,
+// or until an asynchronous action fails, then it returns that error.
+func (a *Actor[S]) process() error {
+	for a.ctx.Err() == nil {
 		select {
 		case <-a.ctx.Done():
-			finalErr = &ActorError{
-				Op:   "run",
-				Err:  a.ctx.Err(),
-				Code: ErrShutdown,
-			}
-			return
-
 		case req := <-a.requests:
-			err := a.executeRequest(req)
-			if err != nil {
-				// Error from action execution, stop actor
-				finalErr = err
-				return
+			if err := a.executeRequest(req); err != nil {
+				return err
 			}
 		}
 	}
+	return nil
+}
+
+// drain executes the requests still queued when the actor has been stopped,
+// limited by the shutdown timeout. It returns the final error of the actor.
+func (a *Actor[S]) drain() error {
+	ctx := a.shutdownContext()
+
+	// The context is canceled, so submitters don't block. Once all current
+	// ones are done the queue cannot grow anymore.
+	a.submitting.Lock()
+	pending := len(a.requests)
+	a.submitting.Unlock()
+
+	for ; pending > 0; pending-- {
+		if ctx.Err() != nil {
+			return &ActorError{
+				Op:   "shutdown",
+				Err:  ctx.Err(),
+				Code: ErrTimeout,
+			}
+		}
+		if err := a.executeRequest(<-a.requests); err != nil {
+			return err
+		}
+	}
+	return &ActorError{
+		Op:   "run",
+		Err:  a.ctx.Err(),
+		Code: ErrShutdown,
+	}
+}
+
+// shutdownContext returns the context limiting the shutdown. The time
+// starts with the first call.
+func (a *Actor[S]) shutdownContext() context.Context {
+	if a.shutdownCtx == nil {
+		a.shutdownCtx, a.shutdownCancel = context.WithTimeout(
+			context.Background(), a.config.ShutdownTimeout())
+	}
+	return a.shutdownCtx
 }
 
 // executeRequest runs a single request.
@@ -138,41 +208,156 @@ func (a *Actor[S]) executeRequest(req *request[S]) error {
 	default:
 	}
 
-	var actionErr error
-
-	// Apply action timeout if configured
 	if timeout := a.config.ActionTimeout(); timeout > 0 {
-		ctx, cancel := context.WithTimeout(req.ctx, timeout)
-		defer cancel()
+		return a.executeWithTimeout(req, timeout)
+	}
+	return req.finish(req.action(&a.state))
+}
 
-		done := make(chan error, 1)
-		go func() {
-			done <- req.action(&a.state)
-		}()
+// executeWithTimeout runs a single request and answers it at the latest when
+// the timeout expires. Actions cannot be interrupted, so the actor waits for
+// an expired one before it continues. Otherwise two actions would access the
+// state at the same time.
+func (a *Actor[S]) executeWithTimeout(req *request[S], timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
 
+	result := make(chan error, 1)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		result <- req.action(&a.state)
+	}()
+
+	select {
+	case <-ended:
 		select {
-		case actionErr = <-done:
-			// Action completed
-		case <-ctx.Done():
-			actionErr = &ActorError{
+		case err := <-result:
+			return req.finish(err)
+		default:
+			return req.finish(&ActorError{
 				Op:   "execute",
-				Err:  ctx.Err(),
-				Code: ErrTimeout,
-			}
+				Err:  errActionExited,
+				Code: ErrCanceled,
+			})
 		}
-	} else {
-		// No timeout, execute directly
-		actionErr = req.action(&a.state)
+	case <-ctx.Done():
 	}
 
-	// Send result back if synchronous
-	if req.done != nil {
-		req.done <- actionErr
+	err := req.finish(&ActorError{
+		Op:   "execute",
+		Err:  ctx.Err(),
+		Code: ErrTimeout,
+	})
+	if err != nil {
+		// Asynchronous, so the actor has to stop.
+		a.cancel()
+	}
+
+	select {
+	case <-ended:
+		return err
+	case <-a.ctx.Done():
+	}
+	// When stopping the waiting is limited. If the time is over the action is
+	// abandoned, but then no other one will be executed either.
+	select {
+	case <-ended:
+	case <-a.shutdownContext().Done():
+	}
+	return err
+}
+
+// finish sends the result of the action to the waiting caller. For
+// asynchronous requests it is returned instead.
+func (r *request[S]) finish(err error) error {
+	if r.done != nil {
+		r.done <- err
 		return nil
 	}
+	return err
+}
 
-	// Async action - if it failed, stop the actor
-	return actionErr
+// submit queues a request. The operation is used for the returned error.
+func (a *Actor[S]) submit(op string, req *request[S]) error {
+	if req.action == nil {
+		return &ActorError{
+			Op:   op,
+			Err:  errNilAction,
+			Code: ErrInvalid,
+		}
+	}
+	if req.ctx == nil {
+		return &ActorError{
+			Op:   op,
+			Err:  errNilContext,
+			Code: ErrInvalid,
+		}
+	}
+	if a.IsDone() {
+		return a.shutdownError(op)
+	}
+
+	a.submitting.RLock()
+	defer a.submitting.RUnlock()
+
+	// Never accept requests after a stop, they may not be drained anymore.
+	if a.ctx.Err() != nil {
+		return a.shutdownError(op)
+	}
+
+	select {
+	case a.requests <- req:
+		return nil
+	case <-req.ctx.Done():
+		return &ActorError{
+			Op:   op,
+			Err:  req.ctx.Err(),
+			Code: ErrCanceled,
+		}
+	case <-a.ctx.Done():
+		return a.shutdownError(op)
+	}
+}
+
+// await waits for the result of a queued request. Requests which have not
+// been executed before the end of the actor return a shutdown error, those
+// whose context ends before the result is available a canceled error.
+func (a *Actor[S]) await(op string, req *request[S]) error {
+	select {
+	case err := <-req.done:
+		return err
+	case <-a.done:
+	case <-req.ctx.Done():
+	}
+	// Several may have been ready, the result takes precedence.
+	select {
+	case err := <-req.done:
+		return err
+	default:
+	}
+	if err := req.ctx.Err(); err != nil {
+		return &ActorError{
+			Op:   op,
+			Err:  err,
+			Code: ErrCanceled,
+		}
+	}
+	return a.shutdownError(op)
+}
+
+// shutdownError creates the error for requests not executed due to the end
+// of the actor. It contains the final error if that's already known.
+func (a *Actor[S]) shutdownError(op string) error {
+	err := a.Err()
+	if err == nil {
+		err = a.ctx.Err()
+	}
+	return &ActorError{
+		Op:   op,
+		Err:  err,
+		Code: ErrShutdown,
+	}
 }
 
 // Do executes an action synchronously on the encapsulated state.
@@ -185,6 +370,9 @@ func (a *Actor[S]) executeRequest(req *request[S]) error {
 //	    s.value++
 //	})
 func (a *Actor[S]) Do(action func(*S)) error {
+	if action == nil {
+		return a.DoWithError(nil)
+	}
 	return a.DoWithError(func(s *S) error {
 		action(s)
 		return nil
@@ -193,46 +381,29 @@ func (a *Actor[S]) Do(action func(*S)) error {
 
 // DoWithError executes an action synchronously that can return an error.
 func (a *Actor[S]) DoWithError(action func(*S) error) error {
-	return a.DoWithErrorContext(a.ctx, action)
+	return a.DoWithErrorContext(context.Background(), action)
 }
 
 // DoWithErrorContext executes an action synchronously with a custom context.
+// If the context ends first an error is returned at once. An action still
+// queued then will be skipped, but a running one cannot be interrupted and
+// continues. So it may still change the state and captured variables.
 func (a *Actor[S]) DoWithErrorContext(ctx context.Context, action func(*S) error) error {
-	if a.IsDone() {
-		return &ActorError{
-			Op:   "do",
-			Err:  a.Err(),
-			Code: ErrShutdown,
-		}
-	}
-
 	req := &request[S]{
 		ctx:    ctx,
 		action: action,
 		done:   make(chan error, 1),
 	}
-
-	select {
-	case a.requests <- req:
-		return <-req.done
-	case <-ctx.Done():
-		return &ActorError{
-			Op:   "do",
-			Err:  ctx.Err(),
-			Code: ErrCanceled,
-		}
-	case <-a.ctx.Done():
-		return &ActorError{
-			Op:   "do",
-			Err:  a.ctx.Err(),
-			Code: ErrShutdown,
-		}
+	if err := a.submit("do", req); err != nil {
+		return err
 	}
+	return a.await("do", req)
 }
 
-// DoWithErrorTimeout executes an action with a timeout.
+// DoWithErrorTimeout executes an action with a timeout. It covers queueing and
+// execution, see DoWithErrorContext for the effects of exceeding it.
 func (a *Actor[S]) DoWithErrorTimeout(timeout time.Duration, action func(*S) error) error {
-	ctx, cancel := context.WithTimeout(a.ctx, timeout)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	return a.DoWithErrorContext(ctx, action)
 }
@@ -247,6 +418,9 @@ func (a *Actor[S]) DoWithErrorTimeout(timeout time.Duration, action func(*S) err
 //	    s.value++
 //	})
 func (a *Actor[S]) DoAsync(action func(*S)) error {
+	if action == nil {
+		return a.DoAsyncWithError(nil)
+	}
 	return a.DoAsyncWithError(func(s *S) error {
 		action(s)
 		return nil
@@ -256,41 +430,16 @@ func (a *Actor[S]) DoAsync(action func(*S)) error {
 // DoAsyncWithError executes an action asynchronously that can return an error.
 // Errors from async actions will cause the actor to stop.
 func (a *Actor[S]) DoAsyncWithError(action func(*S) error) error {
-	return a.DoAsyncWithErrorContext(a.ctx, action)
+	return a.DoAsyncWithErrorContext(context.Background(), action)
 }
 
 // DoAsyncWithErrorContext executes an action asynchronously with a custom context.
 func (a *Actor[S]) DoAsyncWithErrorContext(ctx context.Context, action func(*S) error) error {
-	if a.IsDone() {
-		return &ActorError{
-			Op:   "do-async",
-			Err:  a.Err(),
-			Code: ErrShutdown,
-		}
-	}
-
-	req := &request[S]{
+	return a.submit("do-async", &request[S]{
 		ctx:    ctx,
 		action: action,
 		done:   nil, // No response channel = async
-	}
-
-	select {
-	case a.requests <- req:
-		return nil
-	case <-ctx.Done():
-		return &ActorError{
-			Op:   "do-async",
-			Err:  ctx.Err(),
-			Code: ErrCanceled,
-		}
-	case <-a.ctx.Done():
-		return &ActorError{
-			Op:   "do-async",
-			Err:  a.ctx.Err(),
-			Code: ErrShutdown,
-		}
-	}
+	})
 }
 
 // DoAsyncAwait queues an action asynchronously and returns an awaiter function.
@@ -306,6 +455,9 @@ func (a *Actor[S]) DoAsyncWithErrorContext(ctx context.Context, action func(*S) 
 //	// Do other work...
 //	err := await() // Now wait for the action to complete
 func (a *Actor[S]) DoAsyncAwait(action func(*S)) func() error {
+	if action == nil {
+		return a.DoAsyncAwaitWithError(nil)
+	}
 	return a.DoAsyncAwaitWithError(func(s *S) error {
 		action(s)
 		return nil
@@ -316,63 +468,25 @@ func (a *Actor[S]) DoAsyncAwait(action func(*S)) func() error {
 // The awaiter function blocks until the action completes and returns the action's error.
 // The awaiter function is safe to call multiple times - it will return the same result each time.
 func (a *Actor[S]) DoAsyncAwaitWithError(action func(*S) error) func() error {
-	return a.DoAsyncAwaitWithErrorContext(a.ctx, action)
+	return a.DoAsyncAwaitWithErrorContext(context.Background(), action)
 }
 
 // DoAsyncAwaitWithErrorContext queues an action with a custom context and returns an awaiter.
 // The awaiter function blocks until the action completes and returns the action's error.
 // The awaiter function is safe to call multiple times - it will return the same result each time.
 func (a *Actor[S]) DoAsyncAwaitWithErrorContext(ctx context.Context, action func(*S) error) func() error {
-	// Create done channel immediately for result delivery
-	done := make(chan error, 1)
-	var queueErr error
-
-	// Try to queue the request
-	if a.IsDone() {
-		queueErr = &ActorError{
-			Op:   "do-async-await",
-			Err:  a.Err(),
-			Code: ErrShutdown,
-		}
-	} else {
-		req := &request[S]{
-			ctx:    ctx,
-			action: action,
-			done:   done, // Has done channel = result will be sent back
-		}
-
-		select {
-		case a.requests <- req:
-			// Successfully queued
-		case <-ctx.Done():
-			queueErr = &ActorError{
-				Op:   "do-async-await",
-				Err:  ctx.Err(),
-				Code: ErrCanceled,
-			}
-		case <-a.ctx.Done():
-			queueErr = &ActorError{
-				Op:   "do-async-await",
-				Err:  a.ctx.Err(),
-				Code: ErrShutdown,
-			}
-		}
+	req := &request[S]{
+		ctx:    ctx,
+		action: action,
+		done:   make(chan error, 1), // Has done channel = result will be sent back
 	}
-
-	// Return awaiter function that caches the result using sync.Once
-	var once sync.Once
-	var result error
-
-	return func() error {
-		once.Do(func() {
-			if queueErr != nil {
-				result = queueErr
-			} else {
-				result = <-done
-			}
-		})
-		return result
+	if err := a.submit("do-async-await", req); err != nil {
+		return func() error { return err }
 	}
+	// Cache the result for multiple calls.
+	return sync.OnceValue(func() error {
+		return a.await("do-async-await", req)
+	})
 }
 
 // Query retrieves a value from the state synchronously.
@@ -384,11 +498,12 @@ func (a *Actor[S]) DoAsyncAwaitWithErrorContext(ctx context.Context, action func
 //	    return s.value
 //	})
 func (a *Actor[S]) Query(getter func(*S) any) (any, error) {
-	var result any
-	err := a.Do(func(s *S) {
-		result = getter(s)
+	if getter == nil {
+		return a.Update(nil)
+	}
+	return a.Update(func(s *S) (any, error) {
+		return getter(s), nil
 	})
-	return result, err
 }
 
 // Update modifies the state and returns a result in a single atomic operation.
@@ -402,16 +517,31 @@ func (a *Actor[S]) Query(getter func(*S) any) (any, error) {
 //	    return old, nil
 //	})
 func (a *Actor[S]) Update(updater func(*S) (any, error)) (any, error) {
-	var result any
+	if updater == nil {
+		return nil, a.DoWithError(nil)
+	}
+	// Using a channel as the updater may still run after a timeout.
+	results := make(chan any, 1)
 	err := a.DoWithError(func(s *S) error {
-		var err error
-		result, err = updater(s)
+		result, err := updater(s)
+		results <- result
 		return err
 	})
-	return result, err
+	select {
+	case result := <-results:
+		return result, err
+	default:
+		return nil, err
+	}
 }
 
-// Stop gracefully shuts down the actor.
+// Stop gracefully shuts down the actor. It returns immediately, use Done to
+// wait for the end. New actions are rejected, the already queued ones are
+// still executed as long as the shutdown timeout is not exceeded. Canceling
+// the context of the configuration has the same effect.
+//
+// A running action cannot be interrupted. Without an action timeout the actor
+// waits for its end, even beyond the shutdown timeout.
 func (a *Actor[S]) Stop() {
 	a.cancel()
 }
@@ -451,7 +581,8 @@ func (a *Actor[S]) QueueStatus() QueueStatus {
 }
 
 // Repeat executes an action at regular intervals until stopped.
-// Returns a function that stops the repetition.
+// Returns a function that stops the repetition. Nothing is executed if the
+// interval is not positive or the action is nil.
 //
 // Example:
 //
@@ -464,7 +595,13 @@ func (a *Actor[S]) Repeat(interval time.Duration, action func(*S)) func() {
 }
 
 // RepeatWithContext executes an action at intervals with cancellation support.
+// Nothing is executed if the interval is not positive or if the context or the
+// action is nil.
 func (a *Actor[S]) RepeatWithContext(ctx context.Context, interval time.Duration, action func(*S)) func() {
+	if ctx == nil || interval <= 0 || action == nil {
+		return func() {}
+	}
+
 	ctx, cancel := context.WithCancel(ctx)
 
 	go func() {

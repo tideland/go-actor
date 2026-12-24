@@ -107,7 +107,7 @@ Sets the context for lifecycle management.
 Sets the capacity of the actor's request queue.
 
 **Parameters:**
-- `capacity`: Queue size (must be > 0, default: 256)
+- `capacity`: Queue size (must be > 0 and <= 16,777,216, default: 256)
 
 **Returns:**
 - `*Config`: The configuration builder for chaining
@@ -125,6 +125,8 @@ Sets the maximum duration for a single action to execute.
 **Parameters:**
 - `timeout`: Maximum action duration (0 means no timeout, default: 0)
 
+When the timeout is exceeded the caller receives an `ErrTimeout`. The action itself cannot be interrupted, so the next action is executed after it has returned. An action that never returns blocks the actor until it is stopped.
+
 **Returns:**
 - `*Config`: The configuration builder for chaining
 
@@ -136,7 +138,9 @@ cfg := actor.NewConfig(ctx).SetActionTimeout(5 * time.Second)
 
 #### `.SetShutdownTimeout(timeout time.Duration) *Config`
 
-Sets the maximum time to wait for the actor to shut down gracefully.
+Sets the maximum time for executing the queued actions after a stop. When it is exceeded the remaining actions are dropped, their waiting callers receive an `ErrShutdown`, and `Err()` returns an `ErrTimeout`.
+
+Running actions cannot be interrupted. Without an action timeout the actor waits for the running action, even beyond the shutdown timeout.
 
 **Parameters:**
 - `timeout`: Maximum shutdown wait time (default: 5 seconds)
@@ -411,7 +415,9 @@ withdrawn, err := account.Update(func(s *Account) (any, error) {
 
 #### `.Stop()`
 
-Gracefully stops the actor. Processes all queued actions before stopping.
+Gracefully stops the actor. New actions are rejected, all already queued ones are processed before stopping, limited by the shutdown timeout. A failing asynchronous action ends the processing. Canceling the context of the configuration has the same effect.
+
+`Stop()` returns immediately, use `Done()` to wait for the end.
 
 **Example:**
 
@@ -482,7 +488,7 @@ if err := account.Err(); err != nil {
 
 #### `.Repeat(interval time.Duration, action func(*S)) func()`
 
-Schedules an action to execute repeatedly at the specified interval.
+Schedules an action to execute repeatedly at the specified interval. Nothing is executed if the interval is not positive or the action is nil.
 
 **Parameters:**
 - `interval`: Time between executions
@@ -511,7 +517,7 @@ stop()
 
 #### `.RepeatWithContext(ctx context.Context, interval time.Duration, action func(*S)) func()`
 
-Schedules an action to execute repeatedly until the context is canceled.
+Schedules an action to execute repeatedly until the context is canceled. Nothing is executed if the interval is not positive or if the context or the action is nil.
 
 **Parameters:**
 - `ctx`: Context for cancellation
@@ -544,18 +550,19 @@ stop()
 Returns information about the actor's request queue.
 
 **Returns:**
-- `QueueStatus`: Struct containing queue depth and capacity
+- `QueueStatus`: Struct containing queue length and capacity
 
 **Example:**
 
 ```go
 status := account.QueueStatus()
-fmt.Printf("Queue: %d/%d\n", status.Depth, status.Capacity)
+fmt.Printf("Queue: %d/%d\n", status.Length, status.Capacity)
 ```
 
 **QueueStatus fields:**
-- `Depth int`: Current number of queued actions
+- `Length int`: Current number of queued actions
 - `Capacity int`: Maximum queue capacity
+- `IsFull bool`: Whether the queue is at capacity
 
 ---
 
@@ -567,7 +574,7 @@ The `ActorError` type provides detailed error information.
 
 **Fields:**
 - `Code ErrorCode`: The error code
-- `Message string`: Human-readable error message
+- `Op string`: The operation that failed
 - `Err error`: Wrapped underlying error (may be nil)
 
 **Methods:**
@@ -612,15 +619,15 @@ An action exceeded its timeout duration.
 
 #### `ErrCanceled`
 
-The operation was canceled (context cancellation).
+The operation was canceled (context cancellation or exceeded context deadline). An action already running at this time cannot be interrupted. It continues and may still change the state.
 
 #### `ErrPanic`
 
-A panic occurred during action execution. The actor stops when this occurs.
+Reserved, the actor never returns it. Panics inside of actions are not recovered, so they terminate the whole process.
 
 #### `ErrInvalid`
 
-Invalid parameters were provided.
+Invalid parameters were provided, i.e. a nil action or a nil context.
 
 **Example:**
 
@@ -632,8 +639,6 @@ case actor.ErrTimeout:
     // Handle timeout
 case actor.ErrCanceled:
     // Handle cancellation
-case actor.ErrPanic:
-    // Handle panic (actor has stopped)
 case actor.ErrInvalid:
     // Handle invalid parameters
 }
@@ -645,57 +650,45 @@ case actor.ErrInvalid:
 
 ### `Result[T any]`
 
-Generic container for operation results with error handling.
+Generic container for a value and a potential error. Its fields are private, create it with `NewResult()`.
 
-**Fields:**
-- `Value T`: The result value
-- `Err error`: Error if the operation failed
+#### `actor.NewResult[T any](value T, err error) Result[T]`
 
-**Methods:**
+Creates a result containing the value and the error.
 
-#### `.IsOK() bool`
+#### `.Value() T`
+
+Returns the value.
+
+#### `.Err() error`
+
+Returns the error, or nil.
+
+#### `.Ok() bool`
 
 Returns true if there is no error.
-
-#### `.IsErr() bool`
-
-Returns true if there is an error.
-
-#### `.Unwrap() (T, error)`
-
-Returns the value and error.
 
 **Example:**
 
 ```go
-type Result[T any] struct {
-    Value T
-    Err   error
-}
-
 // Usage in custom types
 func (a *Account) WithdrawResult(amount int) actor.Result[bool] {
-    result, err := a.actor.Update(func(s *accountState) (any, error) {
+    err := a.actor.DoWithError(func(s *accountState) error {
         if s.balance < amount {
-            return false, fmt.Errorf("insufficient funds")
+            return fmt.Errorf("insufficient funds")
         }
         s.balance -= amount
-        return true, nil
+        return nil
     })
-    
-    if err != nil {
-        return actor.Result[bool]{Err: err}
-    }
-    
-    return actor.Result[bool]{Value: result.(bool)}
+    return actor.NewResult(err == nil, err)
 }
 
 // Caller
 result := account.WithdrawResult(100)
-if result.IsOK() {
-    fmt.Printf("Withdrawal successful: %v\n", result.Value)
+if result.Ok() {
+    fmt.Printf("Withdrawal successful: %v\n", result.Value())
 } else {
-    log.Printf("Error: %v\n", result.Err)
+    log.Printf("Error: %v\n", result.Err())
 }
 ```
 

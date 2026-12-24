@@ -7,9 +7,14 @@ import (
 	"time"
 )
 
+// maxQueueCapacity limits the queue capacity, as the memory for the
+// queue is allocated when starting the actor.
+const maxQueueCapacity = 1 << 24
+
 // Config configures an Actor using fluent builder pattern.
 // All fields are private and accessed via getters. Validation errors are
-// accumulated and can be checked before creating the actor.
+// accumulated and can be checked before creating the actor. Create it with
+// NewConfig or DefaultConfig, the zero value is invalid.
 type Config struct {
 	// Configuration fields
 	ctx             context.Context
@@ -53,10 +58,14 @@ func (c *Config) SetContext(ctx context.Context) *Config {
 }
 
 // SetQueueCapacity sets the maximum number of pending requests.
-// Must be positive.
+// Must be positive and not larger than 16,777,216 (1 << 24).
 func (c *Config) SetQueueCapacity(capacity int) *Config {
 	if capacity <= 0 {
 		c.wrapError(fmt.Errorf("queue capacity must be positive, got %d", capacity))
+		return c
+	}
+	if capacity > maxQueueCapacity {
+		c.wrapError(fmt.Errorf("queue capacity must not exceed %d, got %d", maxQueueCapacity, capacity))
 		return c
 	}
 	c.queueCapacity = capacity
@@ -65,6 +74,9 @@ func (c *Config) SetQueueCapacity(capacity int) *Config {
 
 // SetActionTimeout sets the maximum time an action can run.
 // Zero means no timeout. Negative values are rejected.
+//
+// When the time is exceeded the caller gets an error, but the action is not
+// interrupted. The actor executes the next action after it has returned.
 func (c *Config) SetActionTimeout(timeout time.Duration) *Config {
 	if timeout < 0 {
 		c.wrapError(fmt.Errorf("action timeout cannot be negative, got %v", timeout))
@@ -74,7 +86,9 @@ func (c *Config) SetActionTimeout(timeout time.Duration) *Config {
 	return c
 }
 
-// SetShutdownTimeout sets the maximum time to wait for graceful shutdown.
+// SetShutdownTimeout sets the maximum time for executing the queued actions
+// after a stop. When exceeded the remaining ones are dropped and their waiting
+// callers get an error.
 // Must be positive.
 func (c *Config) SetShutdownTimeout(timeout time.Duration) *Config {
 	if timeout <= 0 {
@@ -133,10 +147,15 @@ func (c *Config) wrapError(err error) {
 // Validate returns any accumulated validation errors.
 // This is called automatically by Go(), but can be called earlier to check.
 func (c *Config) Validate() error {
+	// Setters never store invalid values, so these are only missing if the
+	// configuration has not been created with NewConfig.
+	if c.ctx == nil || c.queueCapacity <= 0 || c.shutdownTimeout <= 0 {
+		return errors.Join(c.err, errors.New("configuration is incomplete, create it with NewConfig"))
+	}
 	return c.err
 }
 
 // Error is an alias for Validate() for consistency with worker package.
 func (c *Config) Error() error {
-	return c.err
+	return c.Validate()
 }
