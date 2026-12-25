@@ -1,6 +1,8 @@
 # Changelog
 
-### Unreleased
+### v1.3.1 (2026-12-25)
+
+* Documentation only: split the changelog into the sections v1.1.0, v1.2.0 and v1.3.0
 
 ### v1.3.0 (2026-12-25)
 
