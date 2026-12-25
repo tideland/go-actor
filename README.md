@@ -314,3 +314,25 @@ Tideland Go Actor is licensed under the [New BSD License](LICENSE).
 ---
 
 **Copyright (C) 2019-2025 Frank Mueller / Tideland / Germany**
+
+## Supervisor
+
+A `Supervisor` starts, monitors, and restarts children, like in Erlang/OTP.
+
+```go
+sup := actor.NewSupervisor(
+    actor.WithStrategy(actor.OneForOne),
+    actor.WithRestartIntensity(3, time.Minute),
+)
+defer sup.Shutdown(ctx)
+
+err := sup.StartChild("climate", func(ctx context.Context) (actor.Child, error) {
+    return actor.Go(Climate{}, actor.NewConfig(ctx))
+}, actor.Permanent)
+```
+
+`Permanent` children are always restarted, `Transient` ones only after an
+error, `Temporary` ones never. Exceeding the restart intensity terminates all
+children and the supervisor with `ErrIntensity`. `Shutdown()` stops the
+children in reverse start order. One-for-all, rest-for-one, and nested
+supervision are planned for v1.3.0.

@@ -28,6 +28,8 @@ const (
 	ErrPanic
 	// ErrInvalid signals invalid parameters or state.
 	ErrInvalid
+	// ErrIntensity signals that a supervisor exceeded its restart intensity.
+	ErrIntensity
 )
 
 // String implements the Stringer interface.
@@ -45,6 +47,8 @@ func (ec ErrorCode) String() string {
 		return "panic"
 	case ErrInvalid:
 		return "invalid"
+	case ErrIntensity:
+		return "restart intensity exceeded"
 	default:
 		return "unknown error"
 	}

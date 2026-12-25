@@ -1,0 +1,243 @@
+// Tideland Go Actor
+//
+// Copyright (C) 2019-2025 Frank Mueller / Tideland / Germany
+//
+// All rights reserved. Use of this source code is governed
+// by the new BSD license.
+
+package actor_test
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"tideland.dev/go/actor"
+)
+
+type testChild struct {
+	done chan struct{}
+	err  error
+	once sync.Once
+}
+
+func newTestChild() *testChild { return &testChild{done: make(chan struct{})} }
+
+func (c *testChild) Stop()                 { c.end(nil) }
+func (c *testChild) Done() <-chan struct{} { return c.done }
+func (c *testChild) Err() error            { return c.err }
+func (c *testChild) isClosed() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+func (c *testChild) end(err error) {
+	c.once.Do(func() { c.err = err; close(c.done) })
+}
+
+// tracker is a factory recording created children.
+type tracker struct {
+	mu       sync.Mutex
+	children []*testChild
+	stopLog  *[]string
+	id       string
+}
+
+func (t *tracker) factory(ctx context.Context) (actor.Child, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	c := newTestChild()
+	t.children = append(t.children, c)
+	return c, nil
+}
+
+func (t *tracker) count() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.children)
+}
+
+func (t *tracker) last() *testChild {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.children[len(t.children)-1]
+}
+
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not reached")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestSupervisorRestartPolicies(t *testing.T) {
+	sup := actor.NewSupervisor(actor.WithRestartIntensity(100, time.Minute))
+	defer sup.Shutdown(context.Background())
+
+	perm, trans, temp := &tracker{}, &tracker{}, &tracker{}
+	for _, c := range []struct {
+		id string
+		tr *tracker
+		r  actor.Restart
+	}{{"perm", perm, actor.Permanent}, {"trans", trans, actor.Transient}, {"temp", temp, actor.Temporary}} {
+		if err := sup.StartChild(c.id, c.tr.factory, c.r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Normal termination.
+	perm.last().end(nil)
+	trans.last().end(nil)
+	temp.last().end(nil)
+	waitFor(t, func() bool { return perm.count() == 2 })
+	waitFor(t, func() bool { return len(sup.Children()) == 1 })
+	if trans.count() != 1 || temp.count() != 1 {
+		t.Fatal("transient and temporary must not restart after normal exit")
+	}
+
+	// Abnormal termination.
+	if err := sup.StartChild("temp", temp.factory, actor.Temporary); err != nil {
+		t.Fatal(err)
+	}
+	perm.last().end(errors.New("boom"))
+	temp.last().end(errors.New("boom"))
+	waitFor(t, func() bool { return perm.count() == 3 })
+	waitFor(t, func() bool { return len(sup.Children()) == 1 })
+	if temp.count() != 2 {
+		t.Fatal("temporary must never restart")
+	}
+}
+
+func TestSupervisorTransientRestartsAfterError(t *testing.T) {
+	sup := actor.NewSupervisor()
+	defer sup.Shutdown(context.Background())
+	tr := &tracker{}
+	if err := sup.StartChild("t", tr.factory, actor.Transient); err != nil {
+		t.Fatal(err)
+	}
+	tr.last().end(errors.New("boom"))
+	waitFor(t, func() bool { return tr.count() == 2 })
+}
+
+func TestSupervisorIntensity(t *testing.T) {
+	sup := actor.NewSupervisor(actor.WithRestartIntensity(2, time.Minute))
+	a, b := &tracker{}, &tracker{}
+	sup.StartChild("a", a.factory, actor.Permanent)
+	sup.StartChild("b", b.factory, actor.Permanent)
+
+	for i := 0; i < 3; i++ {
+		n := i + 1
+		waitFor(t, func() bool { return a.count() == n })
+		a.last().end(errors.New("boom"))
+	}
+	select {
+	case <-sup.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("supervisor did not terminate")
+	}
+	var aerr *actor.ActorError
+	if !errors.As(sup.Err(), &aerr) || aerr.Code != actor.ErrIntensity {
+		t.Fatalf("unexpected error %v", sup.Err())
+	}
+	if !b.last().isClosed() {
+		t.Fatal("sibling not stopped")
+	}
+	if err := sup.StartChild("c", a.factory, actor.Permanent); err == nil {
+		t.Fatal("start after termination must fail")
+	}
+}
+
+func TestSupervisorOrderedShutdown(t *testing.T) {
+	sup := actor.NewSupervisor()
+	var mu sync.Mutex
+	var order []string
+	for _, id := range []string{"a", "b", "c"} {
+		id := id
+		sup.StartChild(id, func(ctx context.Context) (actor.Child, error) {
+			return &orderChild{testChild: newTestChild(), stop: func() {
+				mu.Lock()
+				order = append(order, id)
+				mu.Unlock()
+			}}, nil
+		}, actor.Permanent)
+	}
+	if err := sup.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := order[0] + order[1] + order[2]; got != "cba" {
+		t.Fatalf("order %q", got)
+	}
+	if err := sup.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type orderChild struct {
+	*testChild
+	stop func()
+}
+
+func (c *orderChild) Stop() { c.stop(); c.testChild.Stop() }
+
+func TestSupervisorShutdownTimeout(t *testing.T) {
+	sup := actor.NewSupervisor()
+	sup.StartChild("stuck", func(ctx context.Context) (actor.Child, error) {
+		return &stuckChild{testChild: newTestChild()}, nil
+	}, actor.Permanent)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := sup.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+type stuckChild struct{ *testChild }
+
+func (c *stuckChild) Stop() {}
+
+func TestSupervisorInvalidAndActors(t *testing.T) {
+	sup := actor.NewSupervisor()
+	defer sup.Shutdown(context.Background())
+	tr := &tracker{}
+	if err := sup.StartChild("x", nil, actor.Permanent); err == nil {
+		t.Fatal("nil factory")
+	}
+	sup.StartChild("x", tr.factory, actor.Permanent)
+	if err := sup.StartChild("x", tr.factory, actor.Permanent); err == nil {
+		t.Fatal("duplicate id")
+	}
+	if err := sup.StartChild("y", func(context.Context) (actor.Child, error) {
+		return nil, errors.New("no")
+	}, actor.Permanent); err == nil {
+		t.Fatal("factory error")
+	}
+
+	// Real actors are restarted after a failing asynchronous action.
+	var mu sync.Mutex
+	var actors []*actor.Actor[int]
+	sup.StartChild("actor", func(ctx context.Context) (actor.Child, error) {
+		a, err := actor.Go(0, actor.NewConfig(ctx))
+		mu.Lock()
+		actors = append(actors, a)
+		mu.Unlock()
+		return a, err
+	}, actor.Permanent)
+	mu.Lock()
+	first := actors[0]
+	mu.Unlock()
+	first.DoAsyncWithError(func(*int) error { return errors.New("boom") })
+	waitFor(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(actors) == 2
+	})
+}
