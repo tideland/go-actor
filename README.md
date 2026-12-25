@@ -334,5 +334,18 @@ stopped. Canceling the supervisor context triggers the ordered shutdown.
 `Permanent` children are always restarted, `Transient` ones only after an
 error, `Temporary` ones never. Exceeding the restart intensity terminates all
 children and the supervisor with `ErrIntensity`. `Shutdown()` stops the
-children in reverse start order. One-for-all, rest-for-one, and nested
-supervision are planned for v1.3.0.
+children in reverse start order.
+
+The strategy `OneForOne` restarts only the failed child. `OneForAll` restarts
+all children, `RestForOne` the failed one and those started after it. A
+supervisor is a `Child` itself, so supervisors can be nested and failures
+escalate to the parent:
+
+```go
+newSub := func(ctx context.Context) (actor.Child, error) {
+    sub := actor.NewSupervisor(actor.WithSupervisorContext(ctx))
+    err := sub.StartChild("climate", newClimate, actor.Permanent)
+    return sub, err
+}
+err = sup.StartChild("subsystem", newSub, actor.Permanent)
+```

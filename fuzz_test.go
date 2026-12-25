@@ -227,3 +227,73 @@ func FuzzActorError(f *testing.F) {
 		}
 	})
 }
+
+// FuzzSupervisor interprets the input as operations on a supervisor with
+// random strategy and checks that it never deadlocks, never panics, and
+// always shuts down with all children stopped.
+func FuzzSupervisor(f *testing.F) {
+	f.Add([]byte{}, uint8(0))
+	f.Add([]byte{0, 1, 2, 3, 8, 9, 10, 16, 17}, uint8(1))
+	f.Add([]byte{0, 8, 16, 24, 1, 9, 2, 10, 3, 11, 12, 13}, uint8(2))
+
+	f.Fuzz(func(t *testing.T, ops []byte, strategy uint8) {
+		if len(ops) > 256 {
+			ops = ops[:256]
+		}
+		sup := actor.NewSupervisor(
+			actor.WithStrategy(actor.Strategy(strategy%3)),
+			actor.WithRestartIntensity(int(strategy)%8+1, time.Minute),
+		)
+		var mu sync.Mutex
+		var all []*testChild
+		factory := func(context.Context) (actor.Child, error) {
+			c := newTestChild()
+			mu.Lock()
+			all = append(all, c)
+			mu.Unlock()
+			return c, nil
+		}
+		ids := []string{"a", "b", "c", "d"}
+
+		for _, op := range ops {
+			id := ids[int(op>>2)%len(ids)]
+			switch op % 4 {
+			case 0:
+				_ = sup.StartChild(id, factory, actor.Restart(op>>4%3))
+			case 1:
+				mu.Lock()
+				if len(all) > 0 {
+					all[int(op)%len(all)].end(errors.New("boom"))
+				}
+				mu.Unlock()
+			case 2:
+				mu.Lock()
+				if len(all) > 0 {
+					all[int(op)%len(all)].end(nil)
+				}
+				mu.Unlock()
+			case 3:
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				_ = sup.StopChild(ctx, id)
+				cancel()
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := sup.Shutdown(ctx); err != nil {
+			t.Fatalf("shutdown: %v", err)
+		}
+		<-sup.Done()
+		if n := len(sup.Children()); n != 0 {
+			t.Fatalf("%d children left", n)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for i, c := range all {
+			if !c.isClosed() {
+				t.Fatalf("child %d still running", i)
+			}
+		}
+	})
+}

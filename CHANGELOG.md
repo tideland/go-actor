@@ -6,6 +6,8 @@
   normal and abnormal termination, restart policies `Permanent`, `Transient`,
   and `Temporary`, the `OneForOne` strategy, restart intensity limits (error code
   `ErrIntensity`), and ordered shutdown in reverse start order, and per-child contexts
+* Added the strategies `OneForAll` and `RestForOne`
+* Added nested supervision, a `Supervisor` is a `Child` and has a non-blocking `Stop()`
 * Fixed callers and awaiters blocking forever when the actor ended before
   their queued action has been executed
 * Fixed `Stop()` dropping queued actions, they are now executed as documented,

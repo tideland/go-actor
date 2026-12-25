@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -305,5 +306,234 @@ func TestSupervisorRestartCancelsOldContext(t *testing.T) {
 	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(ctxs) == 2 })
 	if ctxs[0].Err() == nil || ctxs[1].Err() != nil {
 		t.Fatal("only the old instance context must be canceled")
+	}
+}
+
+// startOrder starts the named trackers with the policy and returns them.
+func startAll(t *testing.T, sup *actor.Supervisor, restart actor.Restart, ids ...string) map[string]*tracker {
+	t.Helper()
+	trs := map[string]*tracker{}
+	for _, id := range ids {
+		tr := &tracker{}
+		trs[id] = tr
+		if err := sup.StartChild(id, tr.factory, restart); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return trs
+}
+
+func TestSupervisorOneForAll(t *testing.T) {
+	sup := actor.NewSupervisor(actor.WithStrategy(actor.OneForAll), actor.WithRestartIntensity(100, time.Minute))
+	defer func() { _ = sup.Shutdown(context.Background()) }()
+	trs := startAll(t, sup, actor.Permanent, "a", "b", "c")
+	old := map[string]*testChild{"a": trs["a"].last(), "b": trs["b"].last(), "c": trs["c"].last()}
+
+	trs["b"].last().end(errors.New("boom"))
+	for _, id := range []string{"a", "b", "c"} {
+		tr := trs[id]
+		waitFor(t, func() bool { return tr.count() == 2 })
+	}
+	if !old["a"].isClosed() || !old["c"].isClosed() {
+		t.Fatal("siblings not stopped")
+	}
+	if got := sup.Children(); len(got) != 3 || got[0] != "a" || got[2] != "c" {
+		t.Fatalf("children %v", got)
+	}
+}
+
+func TestSupervisorRestForOne(t *testing.T) {
+	sup := actor.NewSupervisor(actor.WithStrategy(actor.RestForOne), actor.WithRestartIntensity(100, time.Minute))
+	defer func() { _ = sup.Shutdown(context.Background()) }()
+	trs := startAll(t, sup, actor.Permanent, "a", "b", "c")
+
+	trs["b"].last().end(errors.New("boom"))
+	waitFor(t, func() bool { return trs["b"].count() == 2 && trs["c"].count() == 2 })
+	if trs["a"].count() != 1 {
+		t.Fatal("older child must not be restarted")
+	}
+}
+
+func TestSupervisorGroupStopsInReverseOrderAndStartsInOrder(t *testing.T) {
+	sup := actor.NewSupervisor(actor.WithStrategy(actor.OneForAll))
+	defer func() { _ = sup.Shutdown(context.Background()) }()
+	var mu sync.Mutex
+	var log []string
+	var first *testChild
+	for _, id := range []string{"a", "b", "c"} {
+		id := id
+		_ = sup.StartChild(id, func(ctx context.Context) (actor.Child, error) {
+			mu.Lock()
+			log = append(log, "start "+id)
+			mu.Unlock()
+			c := &orderChild{testChild: newTestChild(), stop: func() {
+				mu.Lock()
+				log = append(log, "stop "+id)
+				mu.Unlock()
+			}}
+			if id == "a" && first == nil {
+				first = c.testChild
+			}
+			return c, nil
+		}, actor.Permanent)
+	}
+	mu.Lock()
+	log = nil
+	mu.Unlock()
+	first.end(errors.New("boom"))
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(log) == 5 })
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"stop c", "stop b", "start a", "start b", "start c"}
+	for i := range want {
+		if log[i] != want[i] {
+			t.Fatalf("got %v, want %v", log, want)
+		}
+	}
+}
+
+func TestSupervisorGroupDropsTemporaryAndRetriesFactoryFailure(t *testing.T) {
+	sup := actor.NewSupervisor(actor.WithStrategy(actor.OneForAll), actor.WithRestartIntensity(5, time.Minute))
+	defer func() { _ = sup.Shutdown(context.Background()) }()
+	a := &tracker{}
+	temp := &tracker{}
+	var calls atomic.Int32
+	flaky := &tracker{}
+	_ = sup.StartChild("a", a.factory, actor.Permanent)
+	_ = sup.StartChild("temp", temp.factory, actor.Temporary)
+	_ = sup.StartChild("flaky", func(ctx context.Context) (actor.Child, error) {
+		if calls.Add(1) == 2 { // first restart attempt fails
+			return nil, errors.New("not yet")
+		}
+		return flaky.factory(ctx)
+	}, actor.Permanent)
+
+	a.last().end(errors.New("boom"))
+	waitFor(t, func() bool { return a.count() == 3 && flaky.count() == 2 })
+	if temp.count() != 1 {
+		t.Fatal("temporary child must not be restarted")
+	}
+	if got := sup.Children(); len(got) != 2 || got[1] != "flaky" {
+		t.Fatalf("children %v", got)
+	}
+	// The instance started by the failed attempt was stopped again.
+	if !a.children[1].isClosed() || a.children[2].isClosed() {
+		t.Fatal("orphan of the failed attempt must be stopped")
+	}
+}
+
+func TestSupervisorIntensityWithGroupStrategy(t *testing.T) {
+	sup := actor.NewSupervisor(actor.WithStrategy(actor.OneForAll), actor.WithRestartIntensity(1, time.Minute))
+	trs := startAll(t, sup, actor.Permanent, "a", "b")
+	trs["a"].last().end(errors.New("boom"))
+	waitFor(t, func() bool { return trs["a"].count() == 2 })
+	trs["b"].last().end(errors.New("boom"))
+	select {
+	case <-sup.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("supervisor must terminate")
+	}
+	if !trs["a"].last().isClosed() {
+		t.Fatal("children must be stopped")
+	}
+}
+
+func newSub(parent context.Context, tr *tracker, opts ...actor.SupervisorOption) (actor.Child, error) {
+	opts = append(opts, actor.WithSupervisorContext(parent))
+	sub := actor.NewSupervisor(opts...)
+	if err := sub.StartChild("leaf", tr.factory, actor.Permanent); err != nil {
+		return nil, err
+	}
+	return sub, nil
+}
+
+func TestSupervisorNestedShutdown(t *testing.T) {
+	root := actor.NewSupervisor()
+	leaf := &tracker{}
+	var sub *actor.Supervisor
+	err := root.StartChild("sub", func(ctx context.Context) (actor.Child, error) {
+		c, err := newSub(ctx, leaf)
+		sub, _ = c.(*actor.Supervisor)
+		return c, err
+	}, actor.Permanent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-sub.Done():
+	default:
+		t.Fatal("sub supervisor not terminated")
+	}
+	if !leaf.last().isClosed() {
+		t.Fatal("leaf not stopped")
+	}
+}
+
+func TestSupervisorNestedEscalation(t *testing.T) {
+	root := actor.NewSupervisor(actor.WithRestartIntensity(10, time.Minute))
+	defer func() { _ = root.Shutdown(context.Background()) }()
+	leaf := &tracker{}
+	var mu sync.Mutex
+	var subs []*actor.Supervisor
+	_ = root.StartChild("sub", func(ctx context.Context) (actor.Child, error) {
+		c, err := newSub(ctx, leaf, actor.WithRestartIntensity(1, time.Minute))
+		mu.Lock()
+		subs = append(subs, c.(*actor.Supervisor))
+		mu.Unlock()
+		return c, err
+	}, actor.Permanent)
+
+	// Two failures exceed the intensity of the sub supervisor, the root
+	// then replaces it by a new one.
+	leaf.last().end(errors.New("boom"))
+	waitFor(t, func() bool { return leaf.count() == 2 })
+	leaf.last().end(errors.New("boom"))
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(subs) == 2 })
+	<-subs[0].Done()
+	var aerr *actor.ActorError
+	if !errors.As(subs[0].Err(), &aerr) || aerr.Code != actor.ErrIntensity {
+		t.Fatalf("unexpected error %v", subs[0].Err())
+	}
+	if subs[1].Err() != nil {
+		t.Fatal("new sub supervisor must run")
+	}
+}
+
+func TestSupervisorStopIsNonBlocking(t *testing.T) {
+	sub := actor.NewSupervisor()
+	_ = sub.StartChild("stuck", func(context.Context) (actor.Child, error) {
+		return &stuckChild{testChild: newTestChild()}, nil
+	}, actor.Permanent)
+	finished := make(chan struct{})
+	go func() { sub.Stop(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("Stop() blocked")
+	}
+}
+
+func TestSupervisorStrategyString(t *testing.T) {
+	for s, want := range map[actor.Strategy]string{
+		actor.OneForOne: "one-for-one", actor.OneForAll: "one-for-all",
+		actor.RestForOne: "rest-for-one", actor.Strategy(42): "unknown strategy",
+	} {
+		if s.String() != want {
+			t.Fatalf("%d: got %q", int(s), s.String())
+		}
+	}
+	for r, want := range map[actor.Restart]string{
+		actor.Permanent: "permanent", actor.Transient: "transient",
+		actor.Temporary: "temporary", actor.Restart(9): "unknown restart",
+	} {
+		if r.String() != want {
+			t.Fatalf("%d: got %q", int(r), r.String())
+		}
+	}
+	if actor.ErrIntensity.String() == "unknown error" {
+		t.Fatal("missing error string")
 	}
 }

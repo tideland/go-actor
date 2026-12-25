@@ -393,3 +393,43 @@ func Example_supervisor() {
 	// Started: 2
 	// Children: [climate]
 }
+
+// Example_supervisorNested demonstrates a supervisor tree with the
+// one-for-all strategy.
+func Example_supervisorNested() {
+	type Worker struct{}
+
+	newWorker := func(ctx context.Context) (actor.Child, error) {
+		return actor.Go(Worker{}, actor.NewConfig(ctx))
+	}
+	// A sub supervisor is a child like an actor.
+	newSubsystem := func(ctx context.Context) (actor.Child, error) {
+		sub := actor.NewSupervisor(
+			actor.WithStrategy(actor.OneForAll),
+			actor.WithSupervisorContext(ctx),
+		)
+		for _, id := range []string{"climate", "industry"} {
+			if err := sub.StartChild(id, newWorker, actor.Permanent); err != nil {
+				return nil, err
+			}
+		}
+		return sub, nil
+	}
+
+	root := actor.NewSupervisor()
+	if err := root.StartChild("subsystem", newSubsystem, actor.Permanent); err != nil {
+		panic(err)
+	}
+	fmt.Println("Children:", root.Children())
+
+	// Shutting down the root stops the sub supervisor and its workers.
+	if err := root.Shutdown(context.Background()); err != nil {
+		panic(err)
+	}
+	<-root.Done()
+	fmt.Println("Done:", len(root.Children()) == 0)
+
+	// Output:
+	// Children: [subsystem]
+	// Done: true
+}

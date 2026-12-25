@@ -530,3 +530,69 @@ func TestPanicIsNotRecovered(t *testing.T) {
 	verify.True(t, failed)
 	verify.True(t, strings.Contains(out, "panic: ouch"), out)
 }
+
+func TestSupervisorNegative(t *testing.T) {
+	ok := func(context.Context) (actor.Child, error) { return newTestChild(), nil }
+	code := func(err error) actor.ErrorCode {
+		var aerr *actor.ActorError
+		if !errors.As(err, &aerr) {
+			t.Fatalf("not an ActorError: %v", err)
+		}
+		return aerr.Code
+	}
+
+	sup := actor.NewSupervisor(nil, actor.WithRestartIntensity(3, time.Minute))
+	if code(sup.StartChild("a", nil, actor.Permanent)) != actor.ErrInvalid {
+		t.Fatal("nil factory")
+	}
+	if code(sup.StartChild("a", ok, actor.Restart(7))) != actor.ErrInvalid {
+		t.Fatal("unknown restart")
+	}
+	if code(sup.StartChild("a", func(context.Context) (actor.Child, error) { return nil, nil }, actor.Permanent)) != actor.ErrInvalid {
+		t.Fatal("nil child")
+	}
+	if code(sup.StopChild(context.Background(), "missing")) != actor.ErrInvalid {
+		t.Fatal("unknown child")
+	}
+	if len(sup.Children()) != 0 {
+		t.Fatal("failed starts must not leave children")
+	}
+	if err := sup.StartChild("a", ok, actor.Permanent); err != nil {
+		t.Fatal(err)
+	}
+	if code(sup.StartChild("a", ok, actor.Permanent)) != actor.ErrInvalid {
+		t.Fatal("duplicate")
+	}
+	if err := sup.StopChild(context.Background(), "a"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.StartChild("a", ok, actor.Permanent); err != nil {
+		t.Fatalf("id must be reusable: %v", err)
+	}
+
+	bad := actor.NewSupervisor(actor.WithStrategy(actor.Strategy(99)))
+	if code(bad.StartChild("a", ok, actor.Permanent)) != actor.ErrInvalid {
+		t.Fatal("unknown strategy")
+	}
+
+	// Repeated and late shutdowns.
+	//lint:ignore SA1012 nil context is tested on purpose
+	if err := sup.Shutdown(nil); err != nil { //nolint:staticcheck
+		t.Fatal(err)
+	}
+	if err := sup.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if code(sup.StartChild("b", ok, actor.Permanent)) != actor.ErrShutdown {
+		t.Fatal("start after shutdown")
+	}
+	sup.Stop()
+}
+
+func TestSupervisorNilParentContext(t *testing.T) {
+	//nolint:staticcheck
+	sup := actor.NewSupervisor(actor.WithSupervisorContext(nil))
+	if err := sup.Shutdown(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
