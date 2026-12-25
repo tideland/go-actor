@@ -27,9 +27,12 @@ type Child interface {
 }
 
 // ChildFactory creates a new Child. It is called for the first start and
-// for every restart. The passed context is canceled when the supervisor
-// shuts down and should be used as context of the created child, e.g.
-// via Config.SetContext().
+// for every restart. The passed context belongs to this child instance and
+// should be used as its context, e.g. via Config.SetContext(). It carries the
+// values of the supervisor context and is canceled after the child has
+// terminated or has been stopped by the supervisor. Canceling the supervisor
+// context does not cancel it directly, the supervisor shuts down in order
+// instead.
 type ChildFactory func(ctx context.Context) (Child, error)
 
 // Restart defines when a terminated child is restarted.
@@ -103,7 +106,9 @@ func WithRestartIntensity(max int, period time.Duration) SupervisorOption {
 	}
 }
 
-// WithSupervisorContext sets the parent context of the supervisor.
+// WithSupervisorContext sets the parent context of the supervisor. Its
+// cancellation shuts the supervisor down like Shutdown() with an unlimited
+// context.
 func WithSupervisorContext(ctx context.Context) SupervisorOption {
 	return func(s *Supervisor) {
 		s.parent = ctx
@@ -115,6 +120,7 @@ type childEntry struct {
 	factory ChildFactory
 	restart Restart
 	child   Child
+	cancel  context.CancelFunc
 }
 
 // Supervisor starts, monitors, and restarts children according to
@@ -124,9 +130,6 @@ type Supervisor struct {
 	maxRestarts int
 	period      time.Duration
 	parent      context.Context
-
-	ctx    context.Context
-	cancel func()
 
 	mu       sync.Mutex
 	children []*childEntry // in start order
@@ -153,11 +156,10 @@ func NewSupervisor(opts ...SupervisorOption) *Supervisor {
 	if s.parent == nil {
 		s.parent = context.Background()
 	}
-	s.ctx, s.cancel = context.WithCancel(s.parent)
 	go func() {
 		// Terminate also when the parent context ends.
 		select {
-		case <-s.ctx.Done():
+		case <-s.parent.Done():
 			s.terminate(nil, context.Background())
 		case <-s.done:
 		}
@@ -188,14 +190,11 @@ func (s *Supervisor) StartChild(id string, factory ChildFactory, restart Restart
 	if s.find(id) != nil {
 		return NewError(op, errors.New("duplicate child id "+id), ErrInvalid)
 	}
-	child, err := factory(s.ctx)
+	entry := &childEntry{id: id, factory: factory, restart: restart}
+	child, err := s.create(entry)
 	if err != nil {
 		return NewError(op, err, ErrInvalid)
 	}
-	if child == nil {
-		return NewError(op, errors.New("factory returned nil"), ErrInvalid)
-	}
-	entry := &childEntry{id: id, factory: factory, restart: restart, child: child}
 	s.children = append(s.children, entry)
 	s.monitor(entry, child)
 	return nil
@@ -212,9 +211,10 @@ func (s *Supervisor) StopChild(ctx context.Context, id string) error {
 		return NewError(op, errors.New("unknown child id "+id), ErrInvalid)
 	}
 	s.remove(entry)
-	child := entry.child
+	child, cancel := entry.child, entry.cancel
 	s.mu.Unlock()
 
+	defer cancel()
 	return stopChild(ctx, child)
 }
 
@@ -271,6 +271,24 @@ func (s *Supervisor) remove(entry *childEntry) {
 	}
 }
 
+// create runs the factory with a fresh context and stores the new
+// instance in the entry. Must be called with s.mu held.
+func (s *Supervisor) create(entry *childEntry) (Child, error) {
+	// Children don't get the parent cancellation directly, so that the
+	// shutdown can stop them in order.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(s.parent))
+	child, err := entry.factory(ctx)
+	if err == nil && child == nil {
+		err = errors.New("factory returned nil")
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	entry.child, entry.cancel = child, cancel
+	return child, nil
+}
+
 // monitor waits for the termination of the child instance.
 func (s *Supervisor) monitor(entry *childEntry, child Child) {
 	go func() {
@@ -287,6 +305,7 @@ func (s *Supervisor) handleExit(entry *childEntry, child Child) {
 		s.mu.Unlock()
 		return
 	}
+	entry.cancel()
 	switch {
 	case entry.restart == Temporary,
 		entry.restart == Transient && child.Err() == nil:
@@ -303,9 +322,7 @@ func (s *Supervisor) handleExit(entry *childEntry, child Child) {
 			go s.terminate(err, context.Background())
 			return
 		}
-		next, err := entry.factory(s.ctx)
-		if err == nil && next != nil {
-			entry.child = next
+		if next, err := s.create(entry); err == nil {
 			s.monitor(entry, next)
 			s.mu.Unlock()
 			return
@@ -346,10 +363,11 @@ func (s *Supervisor) terminate(reason error, ctx context.Context) error {
 	s.children = nil
 	s.mu.Unlock()
 
-	s.cancel()
 	var result error
 	for i := len(children) - 1; i >= 0; i-- {
-		if err := stopChild(ctx, children[i].child); err != nil && result == nil {
+		err := stopChild(ctx, children[i].child)
+		children[i].cancel()
+		if err != nil && result == nil {
 			result = err
 		}
 	}

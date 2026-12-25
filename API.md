@@ -597,6 +597,17 @@ type ChildFactory func(ctx context.Context) (Child, error)
 The factory is called for the first start and each restart. Use the passed
 context for the child, e.g. `actor.NewConfig(ctx)`.
 
+### Contexts and Cancellation
+
+- Each child instance gets its own context, derived from the supervisor
+  context with its values but without its cancellation.
+- It is canceled when the instance has terminated (before a restart), or after
+  the supervisor has stopped it via `StopChild()` or `Shutdown()`.
+- Canceling the supervisor context (`WithSupervisorContext`) starts an ordered
+  shutdown like `Shutdown()`, so children are not canceled all at once.
+- A child ending its own context terminates like any other child and is
+  handled by its restart policy.
+
 ### Restart Policies
 
 - `Permanent`: always restarted

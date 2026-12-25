@@ -241,3 +241,71 @@ func TestSupervisorInvalidAndActors(t *testing.T) {
 		return len(actors) == 2
 	})
 }
+
+func TestSupervisorContexts(t *testing.T) {
+	type key struct{}
+	parent, cancelParent := context.WithCancel(context.WithValue(context.Background(), key{}, "v"))
+	defer cancelParent()
+	sup := actor.NewSupervisor(actor.WithSupervisorContext(parent))
+
+	// Child contexts carry values and are canceled in shutdown order.
+	ctxs := map[string]context.Context{}
+	var mu sync.Mutex
+	var early bool
+	for _, id := range []string{"a", "b"} {
+		id := id
+		sup.StartChild(id, func(ctx context.Context) (actor.Child, error) {
+			mu.Lock()
+			ctxs[id] = ctx
+			mu.Unlock()
+			return &orderChild{testChild: newTestChild(), stop: func() {
+				mu.Lock()
+				defer mu.Unlock()
+				// "b" stops first, "a" must still be alive then.
+				if id == "b" && ctxs["a"].Err() != nil {
+					early = true
+				}
+			}}, nil
+		}, actor.Permanent)
+	}
+	if ctxs["a"].Value(key{}) != "v" {
+		t.Fatal("context values not passed")
+	}
+
+	cancelParent()
+	select {
+	case <-sup.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("parent cancellation did not terminate supervisor")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if early {
+		t.Fatal("child context canceled before its turn")
+	}
+	for id, ctx := range ctxs {
+		if ctx.Err() == nil {
+			t.Fatalf("context of %s not canceled", id)
+		}
+	}
+}
+
+func TestSupervisorRestartCancelsOldContext(t *testing.T) {
+	sup := actor.NewSupervisor()
+	defer sup.Shutdown(context.Background())
+	var mu sync.Mutex
+	var ctxs []context.Context
+	var children []*testChild
+	sup.StartChild("x", func(ctx context.Context) (actor.Child, error) {
+		c := newTestChild()
+		mu.Lock()
+		ctxs, children = append(ctxs, ctx), append(children, c)
+		mu.Unlock()
+		return c, nil
+	}, actor.Permanent)
+	children[0].end(errors.New("boom"))
+	waitFor(t, func() bool { mu.Lock(); defer mu.Unlock(); return len(ctxs) == 2 })
+	if ctxs[0].Err() == nil || ctxs[1].Err() != nil {
+		t.Fatal("only the old instance context must be canceled")
+	}
+}

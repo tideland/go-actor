@@ -327,6 +327,10 @@ defer sup.Shutdown(ctx)
 err := sup.StartChild("climate", newClimate, actor.Permanent)
 ```
 
+Each child instance gets its own context, which carries the values of the
+supervisor context and is canceled when the instance has ended or has been
+stopped. Canceling the supervisor context triggers the ordered shutdown.
+
 `Permanent` children are always restarted, `Transient` ones only after an
 error, `Temporary` ones never. Exceeding the restart intensity terminates all
 children and the supervisor with `ErrIntensity`. `Shutdown()` stops the
