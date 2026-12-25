@@ -578,7 +578,7 @@ Creates a supervisor without children.
 
 | Option | Purpose |
 |---|---|
-| `WithStrategy(Strategy)` | Restart strategy, currently only `OneForOne` |
+| `WithStrategy(Strategy)` | Restart strategy: `OneForOne` (default), `OneForAll`, `RestForOne` |
 | `WithRestartIntensity(max, period)` | At most `max` restarts within `period`, default 3 per minute |
 | `WithSupervisorContext(ctx)` | Parent context, its end shuts the supervisor down |
 
@@ -616,6 +616,38 @@ context for the child, e.g. `actor.NewConfig(ctx)`.
 
 Children not restarted are removed from the supervisor.
 
+### Restart Strategies
+
+- `OneForOne`: only the terminated child is restarted
+- `OneForAll`: all other children are stopped in reverse start order, then all
+  are started again in start order
+- `RestForOne`: the children started after the terminated one are stopped in
+  reverse order, then they and the terminated one are started again in order
+
+A restart of a group counts once for the restart intensity. `Temporary` children
+inside of a restarted group are stopped and removed. If a factory fails during
+a group restart, the already restarted children are stopped again and the
+restart is retried, counting as another restart. While restarting, the
+supervisor is blocked until the stopped children have terminated.
+
+### Nested Supervision
+
+A `*Supervisor` implements `Child`, so it can be started by another supervisor
+with a factory creating it. Use the passed context as parent context:
+
+```go
+sup.StartChild("sub", func(ctx context.Context) (actor.Child, error) {
+    sub := actor.NewSupervisor(actor.WithSupervisorContext(ctx))
+    err := sub.StartChild("worker", newWorker, actor.Permanent)
+    return sub, err
+}, actor.Permanent)
+```
+
+Stopping or shutting down the parent stops the sub supervisor and its children
+in order. A sub supervisor exceeding its restart intensity terminates with
+`ErrIntensity`, which its parent handles by its restart policy, so failures
+escalate upwards.
+
 ### Methods
 
 #### `.StartChild(id string, factory ChildFactory, restart Restart) error`
@@ -636,6 +668,10 @@ Returns the ids of the current children in start order.
 
 Stops all children in reverse start order, each after the previous one has
 terminated. Returns `ctx.Err()` if the context ends first.
+
+#### `.Stop()`
+
+Asks the supervisor to shut down without waiting. Implements `Child`.
 
 #### `.Done() <-chan struct{}` and `.Err() error`
 

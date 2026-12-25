@@ -68,6 +68,12 @@ type Strategy int
 const (
 	// OneForOne restarts only the terminated child.
 	OneForOne Strategy = iota
+	// OneForAll stops all other children in reverse start order and
+	// restarts all children in start order.
+	OneForAll
+	// RestForOne stops the children started after the terminated one in
+	// reverse start order and restarts them together with it in start order.
+	RestForOne
 )
 
 // String implements the Stringer interface.
@@ -75,6 +81,10 @@ func (s Strategy) String() string {
 	switch s {
 	case OneForOne:
 		return "one-for-one"
+	case OneForAll:
+		return "one-for-all"
+	case RestForOne:
+		return "rest-for-one"
 	default:
 		return "unknown strategy"
 	}
@@ -184,19 +194,20 @@ func (s *Supervisor) StartChild(id string, factory ChildFactory, restart Restart
 	if s.stopping {
 		return NewError(op, nil, ErrShutdown)
 	}
-	if s.strategy != OneForOne {
-		return NewError(op, errors.New("unsupported strategy"), ErrInvalid)
+	if s.strategy < OneForOne || s.strategy > RestForOne {
+		return NewError(op, errors.New("unknown strategy"), ErrInvalid)
 	}
 	if s.find(id) != nil {
 		return NewError(op, errors.New("duplicate child id "+id), ErrInvalid)
 	}
 	entry := &childEntry{id: id, factory: factory, restart: restart}
-	child, err := s.create(entry)
+	inst, err := s.create(entry)
 	if err != nil {
 		return NewError(op, err, ErrInvalid)
 	}
+	entry.child, entry.cancel = inst.child, inst.cancel
 	s.children = append(s.children, entry)
-	s.monitor(entry, child)
+	s.monitor(entry, inst.child)
 	return nil
 }
 
@@ -232,6 +243,12 @@ func (s *Supervisor) Children() []string {
 // Done returns a channel closed when the supervisor has terminated.
 func (s *Supervisor) Done() <-chan struct{} {
 	return s.done
+}
+
+// Stop asks the supervisor to shut down without waiting, so it can be
+// supervised as a Child by another supervisor. Use Shutdown() to wait.
+func (s *Supervisor) Stop() {
+	go func() { _ = s.terminate(nil, context.Background()) }()
 }
 
 // Err returns the reason of the termination, nil after a regular Shutdown().
@@ -271,9 +288,14 @@ func (s *Supervisor) remove(entry *childEntry) {
 	}
 }
 
-// create runs the factory with a fresh context and stores the new
-// instance in the entry. Must be called with s.mu held.
-func (s *Supervisor) create(entry *childEntry) (Child, error) {
+// instance is a created child with its context cancel function.
+type instance struct {
+	child  Child
+	cancel context.CancelFunc
+}
+
+// create runs the factory with a fresh context. Must be called with s.mu held.
+func (s *Supervisor) create(entry *childEntry) (instance, error) {
 	// Children don't get the parent cancellation directly, so that the
 	// shutdown can stop them in order.
 	ctx, cancel := context.WithCancel(context.WithoutCancel(s.parent))
@@ -283,10 +305,9 @@ func (s *Supervisor) create(entry *childEntry) (Child, error) {
 	}
 	if err != nil {
 		cancel()
-		return nil, err
+		return instance{}, err
 	}
-	entry.child, entry.cancel = child, cancel
-	return child, nil
+	return instance{child: child, cancel: cancel}, nil
 }
 
 // monitor waits for the termination of the child instance.
@@ -322,12 +343,69 @@ func (s *Supervisor) handleExit(entry *childEntry, child Child) {
 			go func() { _ = s.terminate(err, context.Background()) }()
 			return
 		}
-		if next, err := s.create(entry); err == nil {
-			s.monitor(entry, next)
+		if s.restartGroup(entry) {
 			s.mu.Unlock()
 			return
 		}
 	}
+}
+
+// restartGroup stops and restarts the children affected by the
+// termination of entry according to the strategy. It returns false if
+// a factory failed, then no child of the group is running anymore and
+// the caller may try again. Must be called with s.mu held, which also
+// delays the monitors of the stopped children until they are replaced.
+func (s *Supervisor) restartGroup(entry *childEntry) bool {
+	group := s.children
+	switch s.strategy {
+	case OneForOne:
+		group = []*childEntry{entry}
+	case RestForOne:
+		for i, e := range s.children {
+			if e == entry {
+				group = s.children[i:]
+				break
+			}
+		}
+	}
+	group = append([]*childEntry(nil), group...)
+
+	// Stop in reverse order, the terminated child is already done.
+	for i := len(group) - 1; i >= 0; i-- {
+		if e := group[i]; e != entry {
+			_ = stopChild(context.Background(), e.child)
+			e.cancel()
+		}
+	}
+
+	// Temporary children are not restarted, so they are dropped.
+	var restart []*childEntry
+	for _, e := range group {
+		if e.restart == Temporary {
+			s.remove(e)
+			continue
+		}
+		restart = append(restart, e)
+	}
+
+	// Start in order, all or none.
+	started := make([]instance, 0, len(restart))
+	for _, e := range restart {
+		inst, err := s.create(e)
+		if err != nil {
+			for i := len(started) - 1; i >= 0; i-- {
+				_ = stopChild(context.Background(), started[i].child)
+				started[i].cancel()
+			}
+			return false
+		}
+		started = append(started, inst)
+	}
+	for i, e := range restart {
+		e.child, e.cancel = started[i].child, started[i].cancel
+		s.monitor(e, e.child)
+	}
+	return true
 }
 
 // allowRestart records a restart and reports whether it is within the
