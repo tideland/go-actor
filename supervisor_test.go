@@ -44,8 +44,6 @@ func (c *testChild) end(err error) {
 type tracker struct {
 	mu       sync.Mutex
 	children []*testChild
-	stopLog  *[]string
-	id       string
 }
 
 func (t *tracker) factory(ctx context.Context) (actor.Child, error) {
@@ -81,7 +79,7 @@ func waitFor(t *testing.T, cond func() bool) {
 
 func TestSupervisorRestartPolicies(t *testing.T) {
 	sup := actor.NewSupervisor(actor.WithRestartIntensity(100, time.Minute))
-	defer sup.Shutdown(context.Background())
+	defer func() { _ = sup.Shutdown(context.Background()) }()
 
 	perm, trans, temp := &tracker{}, &tracker{}, &tracker{}
 	for _, c := range []struct {
@@ -119,7 +117,7 @@ func TestSupervisorRestartPolicies(t *testing.T) {
 
 func TestSupervisorTransientRestartsAfterError(t *testing.T) {
 	sup := actor.NewSupervisor()
-	defer sup.Shutdown(context.Background())
+	defer func() { _ = sup.Shutdown(context.Background()) }()
 	tr := &tracker{}
 	if err := sup.StartChild("t", tr.factory, actor.Transient); err != nil {
 		t.Fatal(err)
@@ -131,8 +129,8 @@ func TestSupervisorTransientRestartsAfterError(t *testing.T) {
 func TestSupervisorIntensity(t *testing.T) {
 	sup := actor.NewSupervisor(actor.WithRestartIntensity(2, time.Minute))
 	a, b := &tracker{}, &tracker{}
-	sup.StartChild("a", a.factory, actor.Permanent)
-	sup.StartChild("b", b.factory, actor.Permanent)
+	_ = sup.StartChild("a", a.factory, actor.Permanent)
+	_ = sup.StartChild("b", b.factory, actor.Permanent)
 
 	for i := 0; i < 3; i++ {
 		n := i + 1
@@ -162,7 +160,7 @@ func TestSupervisorOrderedShutdown(t *testing.T) {
 	var order []string
 	for _, id := range []string{"a", "b", "c"} {
 		id := id
-		sup.StartChild(id, func(ctx context.Context) (actor.Child, error) {
+		_ = sup.StartChild(id, func(ctx context.Context) (actor.Child, error) {
 			return &orderChild{testChild: newTestChild(), stop: func() {
 				mu.Lock()
 				order = append(order, id)
@@ -190,7 +188,7 @@ func (c *orderChild) Stop() { c.stop(); c.testChild.Stop() }
 
 func TestSupervisorShutdownTimeout(t *testing.T) {
 	sup := actor.NewSupervisor()
-	sup.StartChild("stuck", func(ctx context.Context) (actor.Child, error) {
+	_ = sup.StartChild("stuck", func(ctx context.Context) (actor.Child, error) {
 		return &stuckChild{testChild: newTestChild()}, nil
 	}, actor.Permanent)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -206,12 +204,12 @@ func (c *stuckChild) Stop() {}
 
 func TestSupervisorInvalidAndActors(t *testing.T) {
 	sup := actor.NewSupervisor()
-	defer sup.Shutdown(context.Background())
+	defer func() { _ = sup.Shutdown(context.Background()) }()
 	tr := &tracker{}
 	if err := sup.StartChild("x", nil, actor.Permanent); err == nil {
 		t.Fatal("nil factory")
 	}
-	sup.StartChild("x", tr.factory, actor.Permanent)
+	_ = sup.StartChild("x", tr.factory, actor.Permanent)
 	if err := sup.StartChild("x", tr.factory, actor.Permanent); err == nil {
 		t.Fatal("duplicate id")
 	}
@@ -224,7 +222,7 @@ func TestSupervisorInvalidAndActors(t *testing.T) {
 	// Real actors are restarted after a failing asynchronous action.
 	var mu sync.Mutex
 	var actors []*actor.Actor[int]
-	sup.StartChild("actor", func(ctx context.Context) (actor.Child, error) {
+	_ = sup.StartChild("actor", func(ctx context.Context) (actor.Child, error) {
 		a, err := actor.Go(0, actor.NewConfig(ctx))
 		mu.Lock()
 		actors = append(actors, a)
@@ -234,7 +232,7 @@ func TestSupervisorInvalidAndActors(t *testing.T) {
 	mu.Lock()
 	first := actors[0]
 	mu.Unlock()
-	first.DoAsyncWithError(func(*int) error { return errors.New("boom") })
+	_ = first.DoAsyncWithError(func(*int) error { return errors.New("boom") })
 	waitFor(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -254,7 +252,7 @@ func TestSupervisorContexts(t *testing.T) {
 	var early bool
 	for _, id := range []string{"a", "b"} {
 		id := id
-		sup.StartChild(id, func(ctx context.Context) (actor.Child, error) {
+		_ = sup.StartChild(id, func(ctx context.Context) (actor.Child, error) {
 			mu.Lock()
 			ctxs[id] = ctx
 			mu.Unlock()
@@ -292,11 +290,11 @@ func TestSupervisorContexts(t *testing.T) {
 
 func TestSupervisorRestartCancelsOldContext(t *testing.T) {
 	sup := actor.NewSupervisor()
-	defer sup.Shutdown(context.Background())
+	defer func() { _ = sup.Shutdown(context.Background()) }()
 	var mu sync.Mutex
 	var ctxs []context.Context
 	var children []*testChild
-	sup.StartChild("x", func(ctx context.Context) (actor.Child, error) {
+	_ = sup.StartChild("x", func(ctx context.Context) (actor.Child, error) {
 		c := newTestChild()
 		mu.Lock()
 		ctxs, children = append(ctxs, ctx), append(children, c)

@@ -160,7 +160,7 @@ func NewSupervisor(opts ...SupervisorOption) *Supervisor {
 		// Terminate also when the parent context ends.
 		select {
 		case <-s.parent.Done():
-			s.terminate(nil, context.Background())
+			_ = s.terminate(nil, context.Background())
 		case <-s.done:
 		}
 	}()
@@ -319,7 +319,7 @@ func (s *Supervisor) handleExit(entry *childEntry, child Child) {
 		if !s.allowRestart() {
 			s.mu.Unlock()
 			err := NewError("supervise", errors.New("restart intensity exceeded by child "+entry.id), ErrIntensity)
-			go s.terminate(err, context.Background())
+			go func() { _ = s.terminate(err, context.Background()) }()
 			return
 		}
 		if next, err := s.create(entry); err == nil {
