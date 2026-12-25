@@ -5,7 +5,6 @@
 [![Go Module](https://img.shields.io/github/go-mod/go-version/tideland/go-actor)](https://github.com/tideland/go-actor/blob/master/go.mod)
 [![GoDoc](https://godoc.org/tideland.dev/go/actor?status.svg)](https://pkg.go.dev/mod/tideland.dev/go/actor?tab=packages)
 ![Workflow](https://github.com/tideland/go-actor/actions/workflows/build.yml/badge.svg)
-[![Go Report Card](https://goreportcard.com/badge/github.com/tideland/go-actor)](https://goreportcard.com/report/tideland.dev/go/actor)
 
 ## Overview
 
@@ -307,28 +306,25 @@ Open an issue on [GitHub](https://github.com/tideland/go-actor/issues) for:
 - Usage questions
 - Documentation improvements
 
-## License
-
-Tideland Go Actor is licensed under the [New BSD License](LICENSE).
-
----
-
-**Copyright (C) 2019-2025 Frank Mueller / Tideland / Germany**
-
 ## Supervisor
 
 A `Supervisor` starts, monitors, and restarts children, like in Erlang/OTP.
+A child is created by a factory, which is called again for every restart:
 
 ```go
-sup := actor.NewSupervisor(
-    actor.WithStrategy(actor.OneForOne),
-    actor.WithRestartIntensity(3, time.Minute),
-)
+func newClimate(ctx context.Context) (actor.Child, error) {
+    return actor.Go(Climate{}, actor.NewConfig(ctx))
+}
+```
+
+The supervisor is configured with options, children are added with an id,
+their factory, and a restart policy:
+
+```go
+sup := actor.NewSupervisor(actor.WithRestartIntensity(3, time.Minute))
 defer sup.Shutdown(ctx)
 
-err := sup.StartChild("climate", func(ctx context.Context) (actor.Child, error) {
-    return actor.Go(Climate{}, actor.NewConfig(ctx))
-}, actor.Permanent)
+err := sup.StartChild("climate", newClimate, actor.Permanent)
 ```
 
 `Permanent` children are always restarted, `Transient` ones only after an

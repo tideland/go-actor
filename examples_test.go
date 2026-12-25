@@ -11,6 +11,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"tideland.dev/go/actor"
@@ -347,4 +348,48 @@ func Example_asyncAwait() {
 	// Output:
 	// All operations queued
 	// Processed: 3
+}
+
+// Example_supervisor demonstrates restarting a permanent child.
+func Example_supervisor() {
+	type Climate struct{}
+
+	// The factory is called for the start and every restart.
+	var (
+		mu     sync.Mutex
+		actors []*actor.Actor[Climate]
+	)
+	newClimate := func(ctx context.Context) (actor.Child, error) {
+		a, err := actor.Go(Climate{}, actor.NewConfig(ctx))
+		mu.Lock()
+		actors = append(actors, a)
+		mu.Unlock()
+		return a, err
+	}
+	started := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(actors)
+	}
+
+	sup := actor.NewSupervisor(actor.WithRestartIntensity(3, time.Minute))
+	defer func() { _ = sup.Shutdown(context.Background()) }()
+
+	if err := sup.StartChild("climate", newClimate, actor.Permanent); err != nil {
+		panic(err)
+	}
+	fmt.Println("Started:", started())
+
+	// Stopping the permanent child makes the supervisor restart it.
+	actors[0].Stop()
+	for started() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	fmt.Println("Started:", started())
+	fmt.Println("Children:", sup.Children())
+
+	// Output:
+	// Started: 1
+	// Started: 2
+	// Children: [climate]
 }

@@ -13,6 +13,7 @@ This document provides a comprehensive reference for the Tideland Go Actor packa
   - [Lifecycle Management](#lifecycle-management)
   - [Repeating Actions](#repeating-actions)
   - [Monitoring](#monitoring)
+- [Supervisor](#supervisor)
 - [Error Handling](#error-handling)
 - [Result Type](#result-type)
 
@@ -566,6 +567,72 @@ fmt.Printf("Queue: %d/%d\n", status.Length, status.Capacity)
 
 ---
 
+## Supervisor
+
+A `Supervisor` starts, monitors, and restarts children like the supervisors of
+Erlang/OTP. Every `*Actor[S]` can be a child.
+
+### `actor.NewSupervisor(opts ...SupervisorOption) *Supervisor`
+
+Creates a supervisor without children.
+
+| Option | Purpose |
+|---|---|
+| `WithStrategy(Strategy)` | Restart strategy, currently only `OneForOne` |
+| `WithRestartIntensity(max, period)` | At most `max` restarts within `period`, default 3 per minute |
+| `WithSupervisorContext(ctx)` | Parent context, its end shuts the supervisor down |
+
+### `Child` and `ChildFactory`
+
+```go
+type Child interface {
+    Stop()
+    Done() <-chan struct{}
+    Err() error
+}
+
+type ChildFactory func(ctx context.Context) (Child, error)
+```
+
+The factory is called for the first start and each restart. Use the passed
+context for the child, e.g. `actor.NewConfig(ctx)`.
+
+### Restart Policies
+
+- `Permanent`: always restarted
+- `Transient`: restarted only if `Err()` is not nil
+- `Temporary`: never restarted
+
+Children not restarted are removed from the supervisor.
+
+### Methods
+
+#### `.StartChild(id string, factory ChildFactory, restart Restart) error`
+
+Starts and supervises a child. The id must be unique. Returns `ErrInvalid` for
+a nil factory, a duplicate id, or a failing factory, and `ErrShutdown` after the
+supervisor has terminated.
+
+#### `.StopChild(ctx context.Context, id string) error`
+
+Stops a child and removes it without restarting.
+
+#### `.Children() []string`
+
+Returns the ids of the current children in start order.
+
+#### `.Shutdown(ctx context.Context) error`
+
+Stops all children in reverse start order, each after the previous one has
+terminated. Returns `ctx.Err()` if the context ends first.
+
+#### `.Done() <-chan struct{}` and `.Err() error`
+
+`Done()` is closed after termination. `Err()` is an `ErrIntensity` error if the
+restart intensity was exceeded, otherwise nil.
+
+---
+
 ## Error Handling
 
 ### ActorError Type
@@ -628,6 +695,10 @@ Reserved, the actor never returns it. Panics inside of actions are not recovered
 #### `ErrInvalid`
 
 Invalid parameters were provided, i.e. a nil action or a nil context.
+
+#### `ErrIntensity`
+
+A supervisor exceeded its restart intensity. Returned by `Supervisor.Err()`.
 
 **Example:**
 
