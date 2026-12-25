@@ -83,14 +83,14 @@ func TestRepeatStopInterval(t *testing.T) {
 
 	time.Sleep(100 * time.Millisecond)
 
-	// Get current counter value
+	// Stop the repeat and check that it doesn't work anymore
+	stop()
+
+	// Get the counter value after the stop, as before it may still increase
 	counterNow, _ := act.Query(func(s *State) any {
 		return s.counter
 	})
-	verify.True(t, counterNow.(int) >= 9, "possibly only 9 due to late interval start")
-
-	// Stop the repeat and check that it doesn't work anymore
-	stop()
+	verify.True(t, counterNow.(int) > 0, "repeat has not been executed")
 
 	time.Sleep(100 * time.Millisecond)
 

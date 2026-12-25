@@ -464,14 +464,16 @@ func TestActorDoAsyncAwaitContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	// Queue with context
+	// Queue with context, the action cannot end before the cancelation
+	release := make(chan struct{})
+	defer close(release)
 	await := act.DoAsyncAwaitWithErrorContext(ctx, func(s *Counter) error {
-		time.Sleep(50 * time.Millisecond)
+		<-release
 		s.value++
 		return nil
 	})
 
-	// Cancel context before action executes
+	// Cancel context before action is done
 	cancel()
 
 	// Awaiter should receive cancellation error

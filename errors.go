@@ -23,10 +23,13 @@ const (
 	ErrTimeout
 	// ErrCanceled signals that the operation was canceled.
 	ErrCanceled
-	// ErrPanic signals that a panic occurred during action execution.
+	// ErrPanic is reserved for panics during action execution. The actor
+	// itself never returns it, panics are not recovered.
 	ErrPanic
 	// ErrInvalid signals invalid parameters or state.
 	ErrInvalid
+	// ErrIntensity signals that a supervisor exceeded its restart intensity.
+	ErrIntensity
 )
 
 // String implements the Stringer interface.
@@ -44,6 +47,8 @@ func (ec ErrorCode) String() string {
 		return "panic"
 	case ErrInvalid:
 		return "invalid"
+	case ErrIntensity:
+		return "restart intensity exceeded"
 	default:
 		return "unknown error"
 	}

@@ -1,5 +1,33 @@
 # Changelog
 
+### Unreleased
+
+* Added `Supervisor` after the Erlang/OTP model: child factories, monitoring of
+  normal and abnormal termination, restart policies `Permanent`, `Transient`,
+  and `Temporary`, the `OneForOne` strategy, restart intensity limits (error code
+  `ErrIntensity`), and ordered shutdown in reverse start order, and per-child contexts
+* Fixed callers and awaiters blocking forever when the actor ended before
+  their queued action has been executed
+* Fixed `Stop()` dropping queued actions, they are now executed as documented,
+  limited by the shutdown timeout; the same applies to canceling the context
+* Fixed concurrent state access after an action timeout, the next action now
+  waits until the expired one has returned
+* The shutdown timeout now also limits running actions when an action timeout is
+  configured, and `Err()` always reports an exceeded shutdown timeout
+* Fixed goroutines of `Repeat()` running on after a failing asynchronous action
+* Stopped actors now always return the error code `ErrShutdown`
+* Contexts and timeouts of callers now also work while their action is running,
+  the caller returns while the action continues
+* Fixed canceling the context of a running asynchronous action stopping the
+  actor when an action timeout is configured
+* Nil actions and contexts are now rejected with `ErrInvalid` instead of crashing
+* `Repeat()` with a non-positive interval, a nil action, or a nil context now does nothing
+  instead of crashing
+* Changing a configuration after starting an actor doesn't influence it anymore
+* `Go()` now returns an error for a zero value configuration, the queue capacity
+  is limited to 16,777,216
+* Added negative tests, shutdown tests, and fuzz tests
+
 ### v1.0.0 (2025-12-22)
 
 * BREAKING: Version 1.0.0 marks the stabilization of the generic actor API

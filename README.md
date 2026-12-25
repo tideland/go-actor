@@ -5,7 +5,6 @@
 [![Go Module](https://img.shields.io/github/go-mod/go-version/tideland/go-actor)](https://github.com/tideland/go-actor/blob/master/go.mod)
 [![GoDoc](https://godoc.org/tideland.dev/go/actor?status.svg)](https://pkg.go.dev/mod/tideland.dev/go/actor?tab=packages)
 ![Workflow](https://github.com/tideland/go-actor/actions/workflows/build.yml/badge.svg)
-[![Go Report Card](https://goreportcard.com/badge/github.com/tideland/go-actor)](https://goreportcard.com/report/tideland.dev/go/actor)
 
 ## Overview
 
@@ -248,7 +247,7 @@ stateDiagram-v2
 
 1. **Creation**: `actor.Go(initialState, config)` starts the actor goroutine
 2. **Running**: Actor processes messages from the queue sequentially
-3. **Draining**: `.Stop()` prevents new messages and processes remaining queue
+3. **Draining**: `.Stop()` prevents new messages and processes remaining queue, limited by the shutdown timeout
 4. **Finalizer**: Cleanup callback (if configured) runs after queue is empty
 5. **Complete**: Actor goroutine exits
 
@@ -307,10 +306,33 @@ Open an issue on [GitHub](https://github.com/tideland/go-actor/issues) for:
 - Usage questions
 - Documentation improvements
 
-## License
+## Supervisor
 
-Tideland Go Actor is licensed under the [New BSD License](LICENSE).
+A `Supervisor` starts, monitors, and restarts children, like in Erlang/OTP.
+A child is created by a factory, which is called again for every restart:
 
----
+```go
+func newClimate(ctx context.Context) (actor.Child, error) {
+    return actor.Go(Climate{}, actor.NewConfig(ctx))
+}
+```
 
-**Copyright (C) 2019-2025 Frank Mueller / Tideland / Germany**
+The supervisor is configured with options, children are added with an id,
+their factory, and a restart policy:
+
+```go
+sup := actor.NewSupervisor(actor.WithRestartIntensity(3, time.Minute))
+defer sup.Shutdown(ctx)
+
+err := sup.StartChild("climate", newClimate, actor.Permanent)
+```
+
+Each child instance gets its own context, which carries the values of the
+supervisor context and is canceled when the instance has ended or has been
+stopped. Canceling the supervisor context triggers the ordered shutdown.
+
+`Permanent` children are always restarted, `Transient` ones only after an
+error, `Temporary` ones never. Exceeding the restart intensity terminates all
+children and the supervisor with `ErrIntensity`. `Shutdown()` stops the
+children in reverse start order. One-for-all, rest-for-one, and nested
+supervision are planned for v1.3.0.
